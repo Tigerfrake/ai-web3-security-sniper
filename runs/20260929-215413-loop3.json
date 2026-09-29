@@ -1,0 +1,92 @@
+{
+  "_meta": {
+    "target": "/home/tigefrake/Documents/Web3/Skill/ai-web3-security-sniper/target/src",
+    "codebase_chars": 93576,
+    "mode": "loop3",
+    "model": "openai/gpt-5.6-luna"
+  },
+  "findings": [
+    {
+      "title": "Zero step duration permanently locks vesting allocations",
+      "severity": "high",
+      "location": "SecondSwap_StepVesting.sol:133 and SecondSwap_StepVesting.sol:172-174",
+      "description": "The constructor computes stepDuration as (endTime - startTime) / numOfSteps without requiring the quotient to be nonzero. SecondSwap_VestingDeployer only checks that steps > 0 and startTime < endTime, so a valid deployment can have more steps than seconds in the vesting period and produce stepDuration == 0. Once the vesting starts, claimable() evaluates elapsedTime / stepDuration and always reverts with division by zero.",
+      "impact": "All allocations in the affected vesting plan become permanently unclaimable after startTime. A seller can deploy such a plan, create allocations, list them, and buyers can pay for allocations that can never release.",
+      "exploit_steps": [
+        "A registered token owner calls SecondSwap_VestingDeployer.deployVesting() with startTime < endTime but steps greater than endTime - startTime, such as startTime=1000, endTime=1001, steps=2.",
+        "The deployment succeeds and creates a StepVesting contract with stepDuration == 0.",
+        "The token owner creates a vesting allocation and lists it through the marketplace, or transfers it to another beneficiary.",
+        "After startTime, the beneficiary calls claim().",
+        "claim() calls claimable(), which performs elapsedTime / stepDuration and reverts because stepDuration is zero."
+      ]
+    },
+    {
+      "title": "Listing a partially claimed vesting allocation lets the seller overclaim escrowed tokens",
+      "severity": "high",
+      "location": "SecondSwap_StepVesting.sol:229-230 and SecondSwap_StepVesting.sol:184-185",
+      "description": "transferVesting reduces the grantor's totalAmount but recalculates releaseRate as grantorVesting.totalAmount / numOfSteps. It does not account for the grantor's already claimed amount or remaining steps. claimable() subsequently returns releaseRate * claimableSteps without checking that the result is no greater than totalAmount - amountClaimed unless the final-step branch is reached. For a 10-step schedule with a 100-token allocation, after the beneficiary claims 80 tokens at step 8, they can list the remaining 20 tokens. The marketplace transfers those 20 tokens to its manager, leaving the grantor's totalAmount at 80 and amountClaimed at 80, then sets releaseRate to 8. At step 9, claimable() returns 8 tokens even though the grantor has zero available allocation, because stepsClaimed + claimableSteps is only 9 and the final residual check is not used.",
+      "impact": "A seller can claim more tokens than their remaining allocation, draining tokens backing marketplace escrow or other vesting allocations. In the concrete example, the vesting contract pays the seller 8 additional tokens while the manager still accounts for a 20-token escrow; the manager allocation becomes undercollateralized and later claims or purchases can fail.",
+      "exploit_steps": [
+        "Create a 10-step vesting plan and create a 100-token allocation for Alice, with the vesting contract funded.",
+        "Wait until step 8 and have Alice claim 80 tokens.",
+        "Have Alice list the remaining 20 tokens through the marketplace. With the default maxSellPercent of 20%, the manager permits this listing and transfers the 20-token allocation from Alice to the manager.",
+        "At step 9, have Alice call claim(). After the listing transfer, Alice's totalAmount is 80, amountClaimed is 80, and releaseRate is recalculated to 8. claimable() returns 8 tokens despite Alice having no available allocation.",
+        "The vesting contract transfers those 8 tokens to Alice, reducing the tokens available to satisfy the manager's 20-token escrow and breaking vesting/accounting solvency."
+      ]
+    },
+    {
+      "title": "Truncated step duration releases the full allocation before endTime",
+      "severity": "medium",
+      "location": "SecondSwap_StepVesting.sol:133 and SecondSwap_StepVesting.sol:167-181",
+      "description": "stepDuration is rounded down, while claimable() treats any currentStep >= numOfSteps as completion. For schedules whose duration is not evenly divisible by the number of steps, numOfSteps * stepDuration is earlier than endTime. For example, a ten-second schedule with six steps has stepDuration == 1; at startTime + 6, which is four seconds before endTime, currentStep == 6 and the final branch releases totalAmount - amountClaimed.",
+      "impact": "Beneficiaries can claim the entire remaining allocation before the configured vesting end time, bypassing the intended lockup and allowing marketplace-purchased allocations to be fully released early.",
+      "exploit_steps": [
+        "Deploy a vesting plan with startTime=0, endTime=10, and numOfSteps=6.",
+        "The contract stores stepDuration == 1 because integer division truncates 10 / 6.",
+        "Create a nonzero allocation for a beneficiary.",
+        "At timestamp 6, while timestamp 10 has not yet been reached, call claim().",
+        "claimable() computes currentStep == 6, satisfies stepsClaimed + claimableSteps >= numOfSteps, and returns the entire remaining allocation."
+      ]
+    },
+    {
+      "title": "Referral rewards are calculated but never paid",
+      "severity": "medium",
+      "location": "SecondSwap_Marketplace.sol:478-492",
+      "description": "_handleTransfers() calculates referralFeeCost for public listings, but the only payment transfers are the buyer payment into the marketplace, the seller payment, and the full buyer-plus-seller fee to feeCollector. No transfer is made to referralFeeCollector or to _referral. The Purchased event nevertheless reports referralFeeCost as referralReward. Additionally, the calculation uses buyerFeeTotal minus the configured referral share, rather than the configured referral share itself.",
+      "impact": "Referrers receive no referral reward, while feeCollector retains the entire buyer fee. The Purchased event reports a reward that was not transferred and can report the non-referral remainder as the reward amount.",
+      "exploit_steps": [
+        "Create a non-private listing with a nonzero buyer fee.",
+        "Have buyer B call spotPurchase() with referrer R as _referral.",
+        "_handleTransfers() calculates a nonzero referralFeeCost.",
+        "Observe that the function transfers only to the seller and feeCollector; it never transfers tokens to R or referralFeeCollector.",
+        "The transaction emits Purchased with referralFeeCost despite R receiving nothing."
+      ]
+    },
+    {
+      "title": "Per-purchase price rounding lets buyers materially underpay",
+      "severity": "medium",
+      "location": "SecondSwap_Marketplace.sol:459-471",
+      "description": "The payment amount is calculated as `(_amount * discountedPrice) / (10 ** vestingTokenDecimals)` independently for every partial purchase, with integer division rounding down. The contract does not track or settle the fractional remainder across purchases, so repeatedly purchasing the minimum amount can produce a materially lower aggregate payment than purchasing the same allocation atomically.",
+      "impact": "A buyer can acquire the full listed allocation while paying substantially less than the seller's configured price. For example, with a 6-decimal vesting token, a listing of 1,000,000 units at price 333,333 and minimum purchase amount 1 can be purchased in 250,000 purchases of 4 units. Each purchase charges `floor(4 * 333,333 / 1,000,000) = 1`, so the buyer pays 250,000 payment units instead of the 333,333 units charged for an atomic purchase.",
+      "exploit_steps": [
+        "A seller lists 1,000,000 units of a 6-decimal vesting plan as a PARTIAL listing with price 333,333 and `minPurchaseAmt` equal to 1.",
+        "The buyer repeatedly calls `spotPurchase` for 4 units.",
+        "Each call passes validation and charges only 1 payment unit because the division in `_handleTransfers` rounds down.",
+        "After 250,000 calls, the buyer has received all 1,000,000 vesting units while paying 250,000 payment units rather than the 333,333 payment units charged for the full amount."
+      ]
+    },
+    {
+      "title": "USDT early-delisting penalty is denominated as 18-decimal wei",
+      "severity": "medium",
+      "location": "SecondSwap_MarketplaceSetting.sol:142-150; SecondSwap_Marketplace.sol:349-358",
+      "description": "The settings constructor initializes `penaltyFee` to `10 ether`, and the marketplace transfers that raw integer amount from the seller's configured USDT token. No USDT decimal normalization is performed. For standard USDT, which has 6 decimals, this requests 10^19 smallest units rather than 10 USDT.",
+      "impact": "A seller with a normal USDT balance cannot delist before `minListingDuration`; the early-unlisting path reverts on the balance check or token transfer. The seller's vesting allocation remains escrowed and the listing cannot be removed until the minimum duration elapses, and the issue can cause extended denial of access if the duration is configured to be long.",
+      "exploit_steps": [
+        "Deploy or configure the marketplace with standard 6-decimal USDT.",
+        "A seller creates a listing and attempts to call `unlistVesting` before `minListingDuration`.",
+        "The marketplace checks for and attempts to transfer `10 ether` USDT units, equal to 10,000,000,000,000 USDT rather than 10 USDT.",
+        "The seller's ordinary USDT balance or allowance is insufficient, so the transaction reverts and the listing remains active with the vesting allocation escrowed."
+      ]
+    }
+  ]
+}

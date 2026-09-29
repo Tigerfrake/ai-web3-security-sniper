@@ -17,14 +17,19 @@ Neither flag adds a judge — Module 2 shipped context and a loop, not a judge,
 so nothing here is scored or judged yet; that is still later.
 """
 
+import json
 import sys
+from datetime import datetime
 from pathlib import Path
 
 from dotenv import load_dotenv
 
+from . import llm
 from .agent import find_bugs, find_bugs_loop, find_bugs_with_context
 from .codebase import load_codebase
 from .context import build_context
+from .judge import judge
+from .lenses import find_bugs_lenses
 from .schema import Finding
 
 # Load KEY=VALUE pairs from a local .env file into the environment, so the
@@ -84,41 +89,104 @@ def _print_finding(index: int, finding: Finding) -> None:
     print(f"    location: {finding.location}")
     print(f"    what:     {finding.description}")
     print(f"    impact:   {finding.impact}")
+    if finding.judge_note:
+        print(f"    judge:    {finding.judge_note}")
     print("    exploit:")
     for step_no, step in enumerate(finding.exploit_steps, start=1):
         print(f"      {step_no}. {step}")
 
 
+def _save_run(
+    findings: list[Finding],
+    target: Path,
+    codebase: str,
+    mode: str,
+    rejected: list[dict] | None = None,
+) -> Path:
+    """Write this run to runs/<timestamp>-<mode>.json, same shape as target/runs/*.json.
+
+    Saved even when there are zero findings, so a bad run is on record too.
+    If the judge rejected anything, those go in a "rejected" list (with reasons)
+    so a wrong rejection is never a lost bug.
+    """
+    runs_dir = Path(__file__).resolve().parent.parent / "runs"
+    runs_dir.mkdir(exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    path = runs_dir / f"{stamp}-{mode}.json"
+    payload = {
+        "_meta": {
+            "target": str(target),
+            "codebase_chars": len(codebase),
+            "mode": mode,
+            "model": llm.MODEL,
+        },
+        "findings": [f.model_dump() for f in findings],
+    }
+    if rejected is not None:
+        payload["rejected"] = rejected
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return path
+
+
 def main() -> None:
-    target, use_context, loop_rounds = _parse_args(sys.argv[1:])
+    argv = sys.argv[1:]
+    use_lenses = "--lenses" in argv
+    use_judge = "--no-judge" not in argv  # --lenses judges by default
+    # _parse_args would read these flags as a path, so strip them first.
+    argv = [a for a in argv if a not in ("--lenses", "--no-judge")]
+    target, use_context, loop_rounds = _parse_args(argv)
 
     print(f"Loading codebase from: {target}")
     codebase = load_codebase(str(target))
 
-    # --loop implies a context pass too (find_bugs_loop always reasons over
-    # invariants, same as find_bugs_with_context) - so check it first. The
-    # plain (no-flag) branch below prints the single combined line Module 1
-    # shipped, byte-for-byte - the two-step "Loaded... / Building context..."
-    # staging only applies to Module 2's new paths, which have an extra step
-    # to narrate.
-    if loop_rounds is not None:
+    rejected: list[dict] | None = None
+
+    if use_lenses:
+        mode = "lenses"
+        print(f"Loaded {len(codebase):,} chars.")
+        print("Building protocol context (Module 2's build_context)...\n")
+        context = build_context(codebase)
+        print("Running lenses in parallel...\n")
+        findings = find_bugs_lenses(codebase, context)
+
+        # Save the raw lens output first: if the judge misbehaves, or you want to
+        # tune its prompt, you can re-judge this file (python -m lucid.judge)
+        # without paying for the lenses again.
+        raw_saved = _save_run(findings, target, codebase, "lenses")
+        print(f"Saved raw lens findings to: {raw_saved}\n")
+
+        if use_judge and findings:
+            print(f"Judging {len(findings)} finding(s)...\n")
+            findings, rejected = judge(findings, codebase)
+            mode = "lenses-judged"
+            print(f"Judge kept {len(findings)}, rejected {len(rejected)}.\n")
+    elif loop_rounds is not None:
+        mode = f"loop{loop_rounds}"
         print(f"Loaded {len(codebase):,} chars.")
         print("Building protocol context (Module 2's build_context)...\n")
         context = build_context(codebase)
         print(f"Running find_bugs_loop for {loop_rounds} round(s)...\n")
         findings = find_bugs_loop(codebase, context, rounds=loop_rounds)
     elif use_context:
+        mode = "context"
         print(f"Loaded {len(codebase):,} chars.")
         print("Building protocol context (Module 2's build_context)...\n")
         context = build_context(codebase)
         print("Asking the context-aware agent...\n")
         findings = find_bugs_with_context(codebase, context)
     else:
+        mode = "plain"
         print(f"Loaded {len(codebase):,} chars. Asking the agent...\n")
         findings = find_bugs(codebase)
 
     # Sort worst-first so the scariest thing is at the top.
     findings.sort(key=lambda f: _SEVERITY_RANK.get(f.severity, 99))
+
+    if mode == "lenses":
+        saved = raw_saved  # judge was skipped: the raw file above is the result
+    else:
+        saved = _save_run(findings, target, codebase, mode, rejected)
+    print(f"Saved run to: {saved}\n")
 
     if not findings:
         print("No findings returned.")
@@ -127,6 +195,11 @@ def main() -> None:
     print(f"=== {len(findings)} finding(s) ===")
     for i, finding in enumerate(findings, start=1):
         _print_finding(i, finding)
+
+    if rejected:
+        print("\n--- rejected by the judge (also saved in the run file) ---")
+        for r in rejected:
+            print(f"  - {r['finding']['title']}\n      {r['reason']}")
 
 
 if __name__ == "__main__":

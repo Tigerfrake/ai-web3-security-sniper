@@ -1,0 +1,453 @@
+{
+  "_meta": {
+    "target": "/home/tigefrake/Documents/Web3/Skill/ai-web3-security-sniper/target/src",
+    "codebase_chars": 93576,
+    "mode": "lenses",
+    "model": "openai/gpt-5.6-luna"
+  },
+  "findings": [
+    {
+      "title": "Zero step duration permanently locks all vesting claims",
+      "severity": "high",
+      "location": "SecondSwap_StepVesting.sol:133, SecondSwap_StepVesting.sol:172-174",
+      "description": "The constructor computes stepDuration as (_endTime - _startTime) / _numOfSteps without requiring the duration to be at least the number of steps. SecondSwap_VestingDeployer only checks startTime < endTime and steps > 0. If the duration is smaller than the step count, stepDuration becomes zero, and claimable() divides by zero for every nonzero vesting after startTime.",
+      "impact": "Every allocation created in the malformed vesting contract becomes permanently unclaimable. The contract has no recovery or withdrawal path, so the ERC-20 tokens backing those allocations remain locked.",
+      "exploit_steps": [
+        "A token owner deploys a vesting plan through SecondSwap_VestingDeployer with startTime = now, endTime = now + 1, and steps = 2.",
+        "The deployment succeeds because the factory does not check endTime - startTime >= steps.",
+        "The issuer creates a positive vesting allocation, funding the StepVesting contract.",
+        "After startTime, the beneficiary calls claim().",
+        "claim() calls claimable(), which evaluates elapsedTime / stepDuration with stepDuration == 0 and reverts; every later claim attempt has the same result."
+      ],
+      "lens": "accounting",
+      "judge_note": ""
+    },
+    {
+      "title": "Aggregated marketplace allocation resets purchased vesting progress",
+      "severity": "medium",
+      "location": "SecondSwap_StepVesting.sol:288-303 and SecondSwap_VestingManager.sol:139, 163",
+      "description": "When an allocation is transferred into an already-used beneficiary record, _createVesting() adds the amount but ignores the _stepsClaimed argument and retains the recipient's existing stepsClaimed value. The vesting manager aggregates all listed allocations under address(this), and completePurchase() later transfers from this aggregate. Consequently, a seller's allocation that has already progressed to step k can be merged into a manager record with stepsClaimed == 0, then transferred to a buyer with stepsClaimed == 0. The buyer's release schedule is therefore recalculated from the beginning rather than preserving the seller's progress.",
+      "impact": "A buyer can claim tokens earlier than the seller's original vesting schedule permits. In particular, tokens that the seller had already claimed from earlier steps can be represented as a fresh allocation and become immediately claimable by the buyer, breaking the vesting-time invariant and enabling premature sale or disposal of the tokens.",
+      "exploit_steps": [
+        "Create two allocations in the same StepVesting plan. Seller A lists an unclaimed allocation first, causing the vesting manager's aggregate allocation to be created with stepsClaimed == 0.",
+        "Wait until step 5 of a 10-step schedule.",
+        "Seller B claims the first 5 steps of a 100-token allocation, so amountClaimed == 50 and stepsClaimed == 5.",
+        "Seller B lists the remaining 50 tokens. transferVesting() sends them to the manager, but _createVesting() takes the existing manager record branch and ignores the passed _stepsClaimed == 5; the manager record remains at stepsClaimed == 0.",
+        "A buyer purchases Seller B's 50-token listing. completePurchase() transfers from the manager, and the buyer's new record is initialized with the manager's stepsClaimed == 0.",
+        "At step 5, the buyer calls claim(). The buyer's record has releaseRate == 5 and claimable() returns 25 tokens, even though the transferred portion was Seller B's post-step-5 unvested remainder and should have no claimable amount at that time."
+      ],
+      "lens": "accounting",
+      "judge_note": ""
+    },
+    {
+      "title": "Referral reward is recorded as the complement of the configured percentage and is not funded",
+      "severity": "medium",
+      "location": "SecondSwap_Marketplace.sol:478-492",
+      "description": "The settings contract documents referralFee as the percentage of fees allocated to referrals, but _handleTransfers() calculates referralFeeCost as buyerFeeTotal minus the configured referral share: buyerFeeTotal - (baseAmount * bfee * referralFee) / (BASE * BASE). With the default referralFee of 1000, the event records 90% of the buyer fee as the referral reward instead of 10%. Moreover, the subsequent transfer sends the full buyerFeeTotal plus sellerFeeTotal to feeCollector and sends nothing to _referral.",
+      "impact": "The Purchased event overstates the referral entitlement and the on-chain payment accounting does not reserve any amount for it. Any event-driven referral distributor can overpay referrals and suffer a loss; if no off-chain distributor exists, the referral receives no reward despite the event reporting one.",
+      "exploit_steps": [
+        "Use a public listing and configure the default referralFee of 1000 basis points.",
+        "A buyer purchases an amount whose baseAmount is 10,000 payment-token units with a nonzero referral address different from the buyer.",
+        "With the default 250-basis-point buyer fee, buyerFeeTotal is 250, but referralFeeCost is recorded as 250 - 25 = 225 rather than the configured 10% share of 25.",
+        "Observe that the marketplace transfers the entire 250 buyer fee, plus the seller fee, to feeCollector and makes no transfer to the referral address.",
+        "If a referral process pays according to Purchased.referralReward, it pays 225 while only 25 was configured as the referral allocation, creating a direct accounting shortfall."
+      ],
+      "lens": "accounting",
+      "judge_note": ""
+    },
+    {
+      "title": "Post-claim vesting transfers allow overclaiming and insolvency",
+      "severity": "high",
+      "location": "SecondSwap_StepVesting.sol:216-232",
+      "description": "When transferring an allocation, the grantor's totalAmount is reduced but releaseRate is reset to totalAmount / numOfSteps. This ignores the grantor's existing amountClaimed and stepsClaimed. After a grantor has claimed tokens, the new rate can exceed the remaining allocation's rate. claimable() does not cap intermediate claims against totalAmount - amountClaimed; it only uses that remainder at the final step.",
+      "impact": "A seller can claim more tokens than the post-transfer allocation contains, consuming tokens backing a buyer's or another beneficiary's allocation. The seller's later final claim can permanently revert due to totalAmount - amountClaimed underflow, and other beneficiaries may be unable to claim their full allocations.",
+      "exploit_steps": [
+        "Create a 10-step vesting schedule for a seller with a total allocation of 100 tokens, and fund the vesting contract with exactly 100 tokens.",
+        "After five steps, have the seller claim 50 tokens. The seller record is approximately totalAmount=100, amountClaimed=50, stepsClaimed=5.",
+        "Using the marketplace's default 20% sell limit, list 20 tokens. The manager transfers those 20 tokens internally and changes the seller record to totalAmount=80, amountClaimed=50, stepsClaimed=5, releaseRate=8 instead of the correct remaining rate of 6.",
+        "Have a buyer purchase the listing before the seller claims again, so the manager's 20-token allocation is transferred to the buyer while the vesting contract still holds the same 100 underlying tokens.",
+        "At step nine, have the seller claim. claimable() returns 4 remaining steps multiplied by the incorrect rate of 8, so the seller receives 32 tokens and amountClaimed becomes 82 even though totalAmount is only 80.",
+        "The seller has received 2 tokens that are backed by the buyer's allocation. The buyer's eventual claim is short or reverts, and the seller's final-step claim reverts because totalAmount - amountClaimed underflows."
+      ],
+      "lens": "lifecycle",
+      "judge_note": ""
+    },
+    {
+      "title": "Vesting manager merges unrelated schedules and makes release timing order-dependent",
+      "severity": "medium",
+      "location": "SecondSwap_StepVesting.sol:288-304 and SecondSwap_VestingManager.sol:121-139, 161-164",
+      "description": "All marketplace-listed allocations are transferred into the single beneficiary address(address(this)) of the vesting contract. When that beneficiary already has an allocation, _createVesting adds the amount but preserves the first allocation's stepsClaimed value. Later purchases transfer allocations to buyers using the manager's shared stepsClaimed rather than the original seller's stepsClaimed.",
+      "impact": "The vesting release schedule of a purchased allocation depends on which seller's listing reached the manager first. A buyer can receive tokens earlier than the seller's schedule would allow, or have tokens delayed, breaking the plan's vesting lifecycle and enabling early token release.",
+      "exploit_steps": [
+        "Use a 10-step vesting plan and arrange for seller A, whose schedule is at step 0, to list 20 tokens first. The manager's shared vesting record now has stepsClaimed=0.",
+        "Advance to step 8. Have seller B, who has already claimed through step 8 and has 20 tokens remaining, list those 20 tokens.",
+        "The manager's transfer into its existing record preserves stepsClaimed=0 rather than seller B's stepsClaimed=8.",
+        "Have a buyer purchase seller B's listing. completePurchase transfers from the manager and creates the buyer's record with _stepsClaimed equal to the manager's shared value, 0.",
+        "At step 8, the buyer's 20-token record has releaseRate=20/10 and claimableSteps=8, allowing the buyer to claim 16 tokens immediately. A direct transfer from seller B would preserve stepsClaimed=8 and would not make any amount claimable at that point.",
+        "Reversing the listing order produces a different release schedule for the same purchased allocation, demonstrating the lifecycle's dependence on user action order."
+      ],
+      "lens": "lifecycle",
+      "judge_note": ""
+    },
+    {
+      "title": "Vesting schedules with more steps than seconds permanently disable claims",
+      "severity": "high",
+      "location": "SecondSwap_StepVesting.sol:117-134 and 161-174",
+      "description": "The constructor computes stepDuration as (_endTime - _startTime) / _numOfSteps without requiring the duration to be at least the number of steps. If the duration is shorter than the number of steps, stepDuration is zero. claimable() then divides elapsedTime by stepDuration.",
+      "impact": "Every claim and claimability query for allocations in such a schedule reverts due to division by zero, permanently preventing beneficiaries from completing the vesting lifecycle and locking the underlying tokens.",
+      "exploit_steps": [
+        "A token owner calls SecondSwap_VestingDeployer.deployVesting with startTime=100, endTime=101, and steps=2. The deployer checks only startTime < endTime and steps > 0.",
+        "The deployed plan computes stepDuration=(101-100)/2=0.",
+        "Create and fund an allocation in the plan.",
+        "After the start time, the beneficiary calls claim(), which invokes claimable() and reverts at elapsedTime / stepDuration.",
+        "All subsequent claims continue to revert because the immutable stepDuration remains zero."
+      ],
+      "lens": "lifecycle",
+      "judge_note": ""
+    },
+    {
+      "title": "Integer-truncated step duration unlocks the full allocation before endTime",
+      "severity": "medium",
+      "location": "SecondSwap_StepVesting.sol:133 and 167-181",
+      "description": "stepDuration uses integer division, while claimable() calculates currentStep as elapsedTime / stepDuration and treats any currentStep at least numOfSteps as the final step. When the vesting duration is not an exact multiple of the number of steps, currentStep can reach numOfSteps before endTime.",
+      "impact": "Beneficiaries can claim their entire remaining allocation before the configured endTime, violating the vesting schedule. The discrepancy can be substantial when the duration is only slightly less than twice the number of steps.",
+      "exploit_steps": [
+        "Deploy a vesting plan with startTime=0, endTime=199, and numOfSteps=100. The resulting stepDuration is 1 second.",
+        "Create and fund a beneficiary allocation.",
+        "At timestamp 100, currentStep is 100 even though endTime is 199.",
+        "claimable() enters the final-step branch because stepsClaimed + claimableSteps >= numOfSteps and returns the entire remaining allocation.",
+        "The beneficiary calls claim() at timestamp 100 and receives all remaining tokens 99 seconds before endTime."
+      ],
+      "lens": "lifecycle",
+      "judge_note": ""
+    },
+    {
+      "title": "Changing the vesting manager strands all active listings",
+      "severity": "medium",
+      "location": "SecondSwap_MarketplaceSetting.sol:285-291 and SecondSwap_Marketplace.sol:363-367, 534-538",
+      "description": "The marketplace does not snapshot the vesting manager used when a listing is created. It looks up the current marketplaceSetting.vestingManager() for every later unlist and purchase. The settings admin can replace that manager while active allocations remain held by the old manager.",
+      "impact": "Existing listings become impossible to settle or cancel after a manager rotation. The old manager remains the beneficiary holding the listed allocation, while the marketplace calls the new manager; the new manager is not authorized by the vesting plan and has no corresponding allocation.",
+      "exploit_steps": [
+        "Configure the marketplace with vesting manager M1 and create an active listing. M1 transfers the seller's allocation into the vesting plan under beneficiary address(M1).",
+        "The settings admin calls setManager(M2), changing the manager returned by the marketplace settings contract without migrating active listings or their allocations.",
+        "The seller or marketplace admin calls unlistVesting, or a buyer calls spotPurchase.",
+        "The marketplace calls M2.unlistVesting or M2.completePurchase. M2 attempts to transfer from address(M2), which has no allocation, and the vesting plan also rejects M2 because the plan's immutable manager is M1.",
+        "The listing remains active while its allocation is stranded in M1. It can only be recovered by restoring the old manager configuration and correctly coordinating the transition."
+      ],
+      "lens": "lifecycle",
+      "judge_note": ""
+    },
+    {
+      "title": "Uninitialized vesting manager proxy can be seized to drain held vesting allocations",
+      "severity": "critical",
+      "location": "SecondSwap_VestingManager.sol:107-109 (initialize)",
+      "description": "The upgradeable vesting manager exposes a public initializer that accepts any address as s2Admin and has no trusted-caller restriction or deployment-time initialization guarantee. If the proxy is deployed without atomically invoking initialize, an attacker can become s2Admin, set marketplace to an attacker-controlled address, and thereby satisfy the onlyMarketplace modifier on completePurchase. completePurchase does not validate a marketplace listing; it only transfers the requested amount from address(this) in the vesting plan.",
+      "impact": "An attacker can transfer all unclaimed vesting allocations currently held by the manager to an address they control, permanently stealing listed or otherwise manager-held user allocations. The attacker can also permanently prevent the intended administrator from initializing the proxy.",
+      "exploit_steps": [
+        "Deploy the SecondSwap_VestingManager behind a proxy without supplying initialization calldata, or otherwise leave initialize callable before protocol setup.",
+        "Ensure a supported vesting plan has an allocation credited to the manager address, such as by transferring an allocation to the manager through an authorized issuer or deployer.",
+        "Call SecondSwap_VestingManager.initialize(attackerAddress) from the attacker account.",
+        "Call setMarketplace(attackerAddress); this succeeds because the attacker is now s2Admin.",
+        "Call completePurchase(attackerAddress, vestingPlan, amount) with an amount up to the manager's available allocation in that vesting plan.",
+        "The manager calls transferVesting(address(this), attackerAddress, amount), and the vesting plan accepts the call because msg.sender is the configured manager, transferring the allocation to the attacker."
+      ],
+      "lens": "access_control",
+      "judge_note": ""
+    },
+    {
+      "title": "Uninitialized vesting deployer proxy can be seized as an authorized vesting operator",
+      "severity": "high",
+      "location": "SecondSwap_VestingDeployer.sol:77-80 (initialize); SecondSwap_StepVesting.sol:216-220 (transferVesting authorization)",
+      "description": "The upgradeable vesting deployer has a public initializer with no trusted-caller restriction. If left uninitialized, any account can set itself as s2Admin and configure arbitrary token-owner mappings. Every StepVesting contract whose vestingDeployer is this deployer proxy treats calls originating from the proxy as authorized, while the deployer only checks that the caller's mapping matches the vesting token. setTokenOwner does not verify that the caller owns the token or that the token is not already associated with another issuer.",
+      "impact": "A first caller can take over the deployer role and, for any compatible StepVesting plan, invoke transferVesting against arbitrary grantors to move their unclaimed vesting allocations to the attacker. At minimum, the intended issuer/admin configuration is permanently hijacked.",
+      "exploit_steps": [
+        "Deploy the SecondSwap_VestingDeployer behind a proxy without initialization calldata, or otherwise leave initialize callable before setup.",
+        "Call initialize(attackerAddress, attackerManager) from the attacker account.",
+        "Call setTokenOwner(targetToken, attackerAddress); this succeeds because the attacker controls s2Admin and no token-ownership proof is required.",
+        "Identify a StepVesting contract whose token() is targetToken and whose vestingDeployer is the seized deployer proxy, with an allocation for a victim grantor.",
+        "Call transferVesting(victim, attackerAddress, amount, stepVesting, transactionId) on the deployer proxy.",
+        "The proxy calls StepVesting.transferVesting, which sees the proxy as msg.sender and accepts it under the vestingDeployer authorization branch, transferring the victim's unclaimed allocation to the attacker."
+      ],
+      "lens": "access_control",
+      "judge_note": ""
+    },
+    {
+      "title": "Post-claim vesting transfers can over-release and drain backing tokens",
+      "severity": "high",
+      "location": "SecondSwap_StepVesting.sol:216-232",
+      "description": "After reducing the grantor's total allocation, transferVesting resets releaseRate to grantorVesting.totalAmount / numOfSteps. This ignores both amountClaimed and the number of remaining steps. A grantor who has already claimed tokens can therefore receive more than their remaining allocation during a later non-final claim. The final-claim branch cannot protect against this because the overclaim occurs before the final step.",
+      "impact": "The grantor can claim more ERC-20 tokens than their post-transfer vesting allocation, draining tokens backing other vesting accounts. The grantor's amountClaimed can exceed totalAmount, after which available() and the final claim underflow and revert.",
+      "exploit_steps": [
+        "Use a vesting plan with 10 steps and maxSellPercent set to 10000, which is permitted by SecondSwap_VestingManager.setMaxSellPercent.",
+        "Give a beneficiary a 100-token allocation and wait until step 1; the beneficiary claims 10 tokens.",
+        "List 80 tokens through the marketplace. The manager transfers 80 tokens from the beneficiary, leaving totalAmount = 20 and amountClaimed = 10. transferVesting sets releaseRate to 20 / 10 = 2 instead of calculating it from the 10 remaining unclaimed tokens and 9 remaining steps.",
+        "At step 9, the beneficiary claims 8 steps. claimable() returns 2 * 8 = 16 tokens because stepsClaimed + claimableSteps is still below numOfSteps.",
+        "The beneficiary has now received 26 tokens while totalAmount is only 20. The vesting contract is short 6 tokens; a later final claim also reverts because totalAmount - amountClaimed underflows."
+      ],
+      "lens": "math_precision",
+      "judge_note": ""
+    },
+    {
+      "title": "Zero step duration permanently bricks vesting claims",
+      "severity": "medium",
+      "location": "SecondSwap_StepVesting.sol:117-134 and 167-174",
+      "description": "The constructor computes stepDuration = (_endTime - _startTime) / _numOfSteps but does not require the duration to be at least the number of steps. A valid deployment under the deployer's checks can therefore set stepDuration to zero. claimable() subsequently divides elapsedTime by stepDuration.",
+      "impact": "Every claimable() and claim() call for a funded beneficiary reverts due to division by zero, permanently preventing claims from that vesting contract and locking its backed tokens unless an external trusted actor transfers the allocations elsewhere.",
+      "exploit_steps": [
+        "Call deployVesting with startTime = 100, endTime = 101, and steps = 2. All deployer checks pass because startTime < endTime and steps > 0.",
+        "The newly deployed vesting contract stores stepDuration = 1 / 2 = 0.",
+        "Create a positive vesting allocation for a beneficiary.",
+        "Have the beneficiary call claim() at or after startTime; claimable() executes elapsedTime / stepDuration and reverts because the denominator is zero."
+      ],
+      "lens": "math_precision",
+      "judge_note": ""
+    },
+    {
+      "title": "Flooring step duration releases the entire allocation before endTime",
+      "severity": "medium",
+      "location": "SecondSwap_StepVesting.sol:133 and 167-181",
+      "description": "stepDuration is rounded down with integer division. claimable() derives currentStep from elapsedTime / stepDuration and treats currentStep >= numOfSteps as the final step. When the schedule duration is not evenly divisible by the number of steps, currentStep can reach numOfSteps strictly before endTime.",
+      "impact": "Beneficiaries can claim their full allocation materially earlier than the configured endTime, breaking the vesting lockup and allowing premature sale or transfer of tokens.",
+      "exploit_steps": [
+        "Deploy a vesting with startTime = 0, endTime = 100, and numOfSteps = 60. The deployment checks pass and stepDuration becomes 100 / 60 = 1.",
+        "Create a positive vesting allocation.",
+        "At timestamp 60, which is 40 seconds before endTime, claimable() computes currentStep = 60.",
+        "Because currentStep >= numOfSteps, claimable() returns the entire remaining allocation, and claim() transfers all tokens before endTime."
+      ],
+      "lens": "math_precision",
+      "judge_note": ""
+    },
+    {
+      "title": "The USDT early-unlisting penalty is not normalized for token decimals",
+      "severity": "medium",
+      "location": "SecondSwap_MarketplaceSetting.sol:142-150 and SecondSwap_Marketplace.sol:346-360",
+      "description": "The default penaltyFee is initialized as 10 ether (10^18 token units), but the marketplace transfers that raw value through the configured USDT token without reading or normalizing its decimals. For a standard 6-decimal USDT deployment, this is 10^12 USDT rather than 10 USDT.",
+      "impact": "Ordinary sellers cannot early-unlist listings unless they hold an infeasibly large USDT balance, temporarily locking their vesting allocations. Sellers who do satisfy the balance requirement are charged 10^12 USDT instead of the intended 10 USDT-sized penalty.",
+      "exploit_steps": [
+        "Configure the settings contract with a standard 6-decimal USDT token.",
+        "Create a listing and attempt to unlist it before minListingDuration expires.",
+        "The marketplace requires balanceOf(msg.sender) >= 10^18 and then transfers exactly 10^18 raw USDT units.",
+        "A seller with a normal 10 USDT balance fails the balance check, while a seller with sufficient balance loses 1,000,000,000,000 USDT in human-readable units."
+      ],
+      "lens": "math_precision",
+      "judge_note": ""
+    },
+    {
+      "title": "Vesting accounting does not account for transfer-tax or rebasing tokens",
+      "severity": "high",
+      "location": "SecondSwap_StepVesting.sol:_createVesting (lines 288-307) and claim (lines 193-201)",
+      "description": "The vesting record is credited with the full `_totalAmount` before `_createVesting` calls `token.safeTransferFrom(tokenIssuer, address(this), _totalAmount)`. No balance-delta check verifies that the vesting contract actually received that amount. Likewise, `claim()` increases `amountClaimed` by the nominal claimable amount while only checking that the token call succeeds; it does not verify the amount actually received by the beneficiary. Fee-on-transfer tokens therefore create undercollateralized vestings, while rebasing tokens can make the vesting balance lower than the recorded allocation.",
+      "impact": "Beneficiaries and marketplace buyers can receive less than their recorded vesting allocation, and later claims can permanently revert once the vesting contract's actual token balance is exhausted. The vesting manager can also transfer nominal allocations that are not fully backed by tokens.",
+      "exploit_steps": [
+        "Use or configure an ERC-20 token that charges a transfer fee, for example 10% on every transfer.",
+        "Deploy a sellable SecondSwap_StepVesting plan for that token and call createVesting for an allocation of 100 tokens.",
+        "The vesting contract records totalAmount as 100, but receives only 90 tokens from the token issuer.",
+        "Wait until the allocation is claimable and have the beneficiary claim the vesting. Claims are accounted for as the full nominal amounts, while the token contract transfers less or eventually reverts after the actual 90-token balance is exhausted.",
+        "Alternatively, list and sell the nominal allocation; the buyer receives a vesting record for the full amount even though the vesting contract cannot fully fund the subsequent claims."
+      ],
+      "lens": "external_calls",
+      "judge_note": ""
+    },
+    {
+      "title": "Marketplace assumes payment-token transfers move the nominal amounts",
+      "severity": "medium",
+      "location": "SecondSwap_Marketplace.sol:addCoin (lines 205-218) and _handleTransfers (lines 459-492)",
+      "description": "addCoin accepts any address without validating its ERC-20 transfer semantics. During settlement, `_handleTransfers` assumes that `safeTransferFrom` credits the marketplace with exactly `baseAmount + buyerFeeTotal`, then sends the nominal seller and fee-collector amounts. SafeERC20 only validates the return convention; it does not verify balance deltas. Fee-on-transfer or rebasing payment tokens can therefore credit less than expected, while tokens returning true without moving balances can make the payment calls appear successful without payment.",
+      "impact": "Taxed or negatively rebasing payment tokens can cause purchases to revert, or consume pre-existing marketplace balances to subsidize nominal payouts. Sellers and fee collectors can receive less than the amounts recorded in the purchase economics. A supported token that returns true without transferring funds allows a buyer to receive the vesting allocation without paying.",
+      "exploit_steps": [
+        "Have the marketplace admin add a fee-on-transfer or otherwise non-standard token as a supported currency.",
+        "Create a listing using that currency and approve the marketplace for the nominal buyer payment.",
+        "Call spotPurchase. The marketplace records no received-amount delta after `safeTransferFrom`, and proceeds using the nominal payment amount.",
+        "If the marketplace received less than the nominal amount, the seller or fee-collector transfer either reverts or is funded from any pre-existing balance held by the marketplace; if the token taxes outgoing transfers, recipients receive less than the nominal amounts.",
+        "With a token whose transferFrom returns true without moving funds, all three payment calls can report success while completePurchase still transfers the vesting allocation to the buyer."
+      ],
+      "lens": "external_calls",
+      "judge_note": ""
+    },
+    {
+      "title": "Unbounded vesting-token decimals can disable listing and purchases",
+      "severity": "medium",
+      "location": "SecondSwap_Marketplace.sol:listVesting (lines 276-287) and _handleTransfers (lines 459-470)",
+      "description": "The marketplace evaluates `10 ** IERC20Extended(...).decimals()` without bounding the returned uint8 value. Since `10 ** 78` exceeds uint256, a token reporting 78 or more decimals causes a checked-arithmetic overflow. `doesFunctionExist` only checks that a call succeeds and does not validate the returned decimal value.",
+      "impact": "A sellable plan backed by a token reporting 78 or more decimals cannot create listings. If an existing token is upgradeable and begins reporting such a value, all purchases from its listings revert, preventing secondary-market settlement until the listing is delisted.",
+      "exploit_steps": [
+        "Configure a sellable vesting plan whose token's decimals() returns 78 or any larger uint8 value.",
+        "Call listVesting for that plan. The existence check succeeds, but evaluating `10 ** decimals()` overflows before the vesting allocation is listed.",
+        "If the token changes its reported decimals after a listing exists, call spotPurchase; `_handleTransfers` reaches the same exponentiation and reverts for every purchase.",
+        "The affected listing cannot be sold through the marketplace and must be recovered by delisting."
+      ],
+      "lens": "external_calls",
+      "judge_note": ""
+    },
+    {
+      "title": "Admin rotation leaves the former admin able to drain marketplace custody",
+      "severity": "high",
+      "location": "SecondSwap_MarketplaceSetting.sol:231-236; SecondSwap_VestingManager.sol:204-206, 161-164",
+      "description": "setS2Admin updates only the marketplace settings contract. It does not update SecondSwap_VestingManager.s2Admin or SecondSwap_VestingDeployer.s2Admin. Consequently, a former marketplace admin remains authorized to call VestingManager.setMarketplace. After setting marketplace to a contract controlled by the former admin, that contract satisfies onlyMarketplace and can call completePurchase directly. completePurchase has no check that a marketplace listing or payment exists; it transfers any allocation held by the manager to an arbitrary buyer.",
+      "impact": "A revoked administrator can drain vesting allocations that are currently held by the vesting manager for live listings, transferring them to an attacker-controlled address without payment. The new marketplace admin cannot revoke this authority through the settings contract.",
+      "exploit_steps": [
+        "A seller creates a listing, causing the vesting manager to hold the listed allocation.",
+        "The current admin calls SecondSwap_MarketplaceSetting.setS2Admin(newAdmin).",
+        "The former admin, still stored as SecondSwap_VestingManager.s2Admin, calls setMarketplace(attackerContract).",
+        "attackerContract calls completePurchase(attackerAddress, vestingPlan, amount) for an amount no greater than the manager's available allocation.",
+        "The vesting manager transfers the allocation to attackerAddress without any marketplace payment or listing validation."
+      ],
+      "lens": "admin_config",
+      "judge_note": ""
+    },
+    {
+      "title": "Replacing the vesting manager can orphan or silently discard live listing allocations",
+      "severity": "medium",
+      "location": "SecondSwap_MarketplaceSetting.sol:285-292; SecondSwap_Marketplace.sol:363-370, 534-538",
+      "description": "setManager changes the manager address without migrating allocations, sold accounting, or checking that the new address implements IVestingManager and is authorized for the marketplace. Existing listings have already transferred vesting allocations to the old manager. If the new manager is a normal newly deployed manager, purchase and unlist calls operate against its empty accounting and revert. If the admin sets the manager to an EOA or other non-contract address, the no-return external calls to unlistVesting or completePurchase can succeed without moving any vesting allocation; the marketplace then marks the listing delisted or sold out and discards its remaining balance.",
+      "impact": "Existing listings can become permanently unavailable for purchase or unlisting. With an invalid non-contract manager, a seller can have the listing marked DELIST while the allocation remains trapped in the old manager, with no normal marketplace recovery path.",
+      "exploit_steps": [
+        "Create a live listing so its vesting allocation is held by the current vesting manager.",
+        "The admin calls SecondSwap_MarketplaceSetting.setManager(addressOfAnEOA). The setter accepts any nonzero address.",
+        "The seller calls unlistVesting for the live listing.",
+        "The marketplace call to the EOA's unlistVesting function returns successfully without changing vesting state.",
+        "The marketplace sets the listing status to DELIST and balance to zero, while the allocation remains under the old manager and cannot be recovered through that listing."
+      ],
+      "lens": "admin_config",
+      "judge_note": ""
+    },
+    {
+      "title": "Marketplace settings address can be replaced with an address that permanently bricks the marketplace",
+      "severity": "medium",
+      "location": "SecondSwap_Marketplace.sol:560-564",
+      "description": "setMarketplaceSettingAddress checks only that the replacement is nonzero. It does not verify that the address implements IMarketplaceSetting or that its s2Admin and dependency values are valid. The marketplace immediately uses the replacement for isMarketplaceFreeze and for authorization. If an EOA or incompatible contract is configured, calls expecting bool or address return data revert, including the freeze modifier and the setter's own s2Admin authorization check, leaving no in-contract path to restore the previous settings address.",
+      "impact": "All listing, purchase, and unlisting operations can be disabled, and the marketplace admin can lose the ability to change the settings address or recover configuration. Existing vesting allocations held for listings remain inaccessible through the marketplace.",
+      "exploit_steps": [
+        "The current admin calls setMarketplaceSettingAddress with an EOA address.",
+        "A user calls listVesting, spotPurchase, or unlistVesting; the isFreeze modifier calls isMarketplaceFreeze on the EOA and reverts while decoding the missing return data.",
+        "The former admin attempts to restore the old settings address, but setMarketplaceSettingAddress now calls the EOA's s2Admin function and reverts for the same reason.",
+        "The marketplace remains bricked unless an external upgrade or other privileged recovery mechanism exists."
+      ],
+      "lens": "admin_config",
+      "judge_note": ""
+    },
+    {
+      "title": "Fee changes are applied retroactively to existing listings",
+      "severity": "medium",
+      "location": "SecondSwap_Marketplace.sol:432-436, 516-517; SecondSwap_MarketplaceSetting.sol:168-183; SecondSwap_VestingManager.sol:223-239",
+      "description": "Listings do not snapshot buyerFee or sellerFee. _getFees reads the current plan override and, when it is -1, the current global defaults at purchase time. Both the settings admin and the vesting manager admin can therefore change the fee applied to a listing after it was created.",
+      "impact": "A seller can list while expecting the current fee and later receive substantially less because sellerFee was increased, while buyers can be charged a different total than the one applicable when the listing was created. For example, increasing sellerFee from 250 to 5000 changes the seller's deduction from 2.5% to 50% of the base amount for every still-live listing using the default fee.",
+      "exploit_steps": [
+        "A seller creates a listing while the default sellerFee is 250 basis points.",
+        "Before purchase, the admin calls setSellerFee(5000), or changes the plan override with setSellerFee(plan, 5000).",
+        "A buyer purchases the listing.",
+        "spotPurchase calls _getFees at purchase time and deducts the newly configured 50% seller fee, even though the listing was created under the previous fee."
+      ],
+      "lens": "admin_config",
+      "judge_note": ""
+    },
+    {
+      "title": "Penalty and minimum-duration changes can retroactively lock sellers out of unlisting",
+      "severity": "medium",
+      "location": "SecondSwap_MarketplaceSetting.sol:206-220; SecondSwap_Marketplace.sol:346-361",
+      "description": "unlistVesting evaluates the current minListingDuration and penaltyFee against the original listing timestamp. These values are not fixed when a listing is created. The admin can increase the duration after a listing has passed its original penalty-free period, or increase penaltyFee to an amount the seller cannot pay.",
+      "impact": "A seller who could previously unlist without penalty can be forced into a new penalty period and may be unable to retrieve the vesting allocation because the current penalty balance or allowance requirement fails. Recovery requires the admin to restore the settings or delist the listing on the seller's behalf.",
+      "exploit_steps": [
+        "A seller creates a listing under the current minimum duration and penalty.",
+        "After the original duration has elapsed, the admin increases minListingDuration to a much larger value and/or increases penaltyFee.",
+        "The seller calls unlistVesting.",
+        "The marketplace treats the listing as an early unlisting under the new settings and requires the new penalty; if the seller lacks the balance or allowance, the transaction reverts and the vesting allocation remains locked in the marketplace flow."
+      ],
+      "lens": "admin_config",
+      "judge_note": ""
+    },
+    {
+      "title": "Critical marketplace dependencies are not validated during initialization",
+      "severity": "medium",
+      "location": "SecondSwap_Marketplace.sol:180-183; SecondSwap_MarketplaceSetting.sol:131-151",
+      "description": "Marketplace.initialize accepts a zero or incompatible _marketplaceSetting without validation. The settings constructor validates only feeCollector and s2Admin; it accepts zero whitelistDeployer, vestingManager, and usdt addresses. These are critical runtime dependencies and there is no settings setter for usdt.",
+      "impact": "A marketplace initialized with a zero settings address cannot pass its freeze or admin checks and cannot be recovered through setMarketplaceSettingAddress. A settings contract with a zero vestingManager makes listings and purchases revert when token or fee data is queried; a zero whitelistDeployer disables private listings; and a zero usdt address makes early unlisting revert. These are deployment-time configurations that can permanently disable core paths.",
+      "exploit_steps": [
+        "Deploy the marketplace proxy and initialize it with address(0) as _marketplaceSetting.",
+        "Call listVesting, spotPurchase, or unlistVesting; the isFreeze modifier calls isMarketplaceFreeze on address(0) and reverts while decoding the return value.",
+        "Attempt to recover with setMarketplaceSettingAddress; its authorization first calls s2Admin on the current zero address and also reverts.",
+        "Alternatively, deploy SecondSwap_MarketplaceSetting with a zero vestingManager or zero usdt; listing/token lookup or early unlisting then reverts for every affected operation."
+      ],
+      "lens": "admin_config",
+      "judge_note": ""
+    },
+    {
+      "title": "Vesting manager authority and marketplace endpoints accept zero addresses",
+      "severity": "medium",
+      "location": "SecondSwap_VestingManager.sol:107-109, 204-214, 247-250; SecondSwap_VestingDeployer.sol:77-80, 152-166",
+      "description": "The vesting manager's initialize, setMarketplace, setAdmin, and setVestingDeployer functions do not reject zero addresses, and the vesting deployer's initialize, setManager, and setAdmin functions likewise accept zero. Setting marketplace to zero makes the onlyMarketplace check unsatisfiable; setting s2Admin to zero makes all onlyAdmin functions permanently inaccessible; setting the deployer manager to zero causes future deployments to use an invalid manager.",
+      "impact": "A reachable administrative misconfiguration can disable all marketplace interactions with the manager, permanently lock manager or deployer administration, or make newly deployed vesting plans unusable. The zero-admin cases have no normal setter-based recovery because no transaction can originate from address(0).",
+      "exploit_steps": [
+        "The current vesting manager admin calls setMarketplace(address(0)); every marketplace call into listVesting, unlistVesting, or completePurchase then fails the onlyMarketplace check.",
+        "Alternatively, the admin calls setAdmin(address(0)); subsequent attempts to call any onlyAdmin manager function fail permanently.",
+        "Alternatively, the vesting deployer admin calls setManager(address(0)); a later deployVesting creates a plan with a zero manager and its setSellable call cannot configure the plan for marketplace use."
+      ],
+      "lens": "admin_config",
+      "judge_note": ""
+    },
+    {
+      "title": "Vesting schedules can be deployed with zero step duration, permanently locking claims",
+      "severity": "high",
+      "location": "SecondSwap_VestingDeployer.sol:104-117 and SecondSwap_StepVesting.sol:133, 161-174",
+      "description": "The deployer only checks startTime < endTime and steps > 0; it does not require endTime - startTime >= steps. SecondSwap_StepVesting computes stepDuration as (endTime - startTime) / numOfSteps. If the duration is shorter than the number of steps, stepDuration becomes zero. Once the vesting reaches startTime, claimable() executes elapsedTime / stepDuration and always reverts with division by zero.",
+      "impact": "Every allocation funded into such a vesting contract becomes unclaimable through claim(), permanently locking the underlying vesting tokens unless an authorized role can move the allocation elsewhere before claims are attempted.",
+      "exploit_steps": [
+        "A token owner deploys a vesting schedule with startTime = T, endTime = T + 1, and steps = 2.",
+        "The deployer accepts the schedule because startTime < endTime and steps > 0.",
+        "The issuer creates a vesting allocation for a beneficiary, funding the StepVesting contract.",
+        "After T + 1, the beneficiary calls claim().",
+        "claim() calls claimable(), which evaluates elapsedTime / stepDuration where stepDuration is zero, so the transaction reverts permanently."
+      ],
+      "lens": "adversarial",
+      "judge_note": ""
+    },
+    {
+      "title": "Permissionless whitelist enrollment lets attackers fill every private-sale slot",
+      "severity": "medium",
+      "location": "SecondSwap_Whitelist.sol:57-63",
+      "description": "whitelistAddress() allows any address to enroll itself and provides no seller approval, deposit, expiry, or removal mechanism. It only checks totalWhitelist < maxWhitelist. An attacker controlling multiple accounts can therefore consume all whitelist capacity before intended buyers enroll.",
+      "impact": "A private listing can be griefed so that legitimate buyers cannot become eligible and every purchase reverts at SecondSwap_Marketplace._validatePurchase(). The seller must manually increase capacity, and an attacker with many accounts can repeat the attack; there is no way to remove the attacker entries.",
+      "exploit_steps": [
+        "A seller creates a private listing with maxWhitelist set to N.",
+        "Before the intended buyers submit their whitelist transactions, the attacker submits whitelistAddress() from N distinct accounts, ordering those transactions ahead of the victims.",
+        "totalWhitelist reaches maxWhitelist and all further whitelistAddress() calls revert.",
+        "An intended buyer calls spotPurchase(), but IWhitelist.validateAddress(buyer) returns false, so the purchase reverts.",
+        "If the seller increases maxWhitelist, the attacker repeats the process with additional accounts."
+      ],
+      "lens": "adversarial",
+      "judge_note": ""
+    },
+    {
+      "title": "Per-purchase rounding allows buyers to underpay by splitting a purchase",
+      "severity": "medium",
+      "location": "SecondSwap_Marketplace.sol:459-471 and 520-527",
+      "description": "The marketplace floors baseAmount independently for every purchase: baseAmount = (_amount * discountedPrice) / 10**decimals(). It does not preserve the price of the aggregate amount. A buyer can split an otherwise valid partial purchase into many amounts whose individual products round down, reducing the total payment. Fees are also calculated from each rounded baseAmount, allowing small purchases to avoid fee rounding.",
+      "impact": "For listings that allow sufficiently small partial purchases, buyers can acquire the full vesting allocation for less than the listed price, with the difference paid by the seller. The loss scales with the number of split purchases and can be material for supported low-decimal payment tokens or large listings.",
+      "exploit_steps": [
+        "Assume the vesting token has 18 decimals. A seller creates a PARTIAL listing for 1e18 vesting units with pricePerUnit = 3 and minPurchaseAmt = 1.",
+        "The buyer purchases 5e17 units. baseAmount is floor(5e17 * 3 / 1e18) = 1.",
+        "The buyer purchases the remaining 5e17 units. The second baseAmount is also 1, so the seller receives 2 payment units.",
+        "A single purchase of the full 1e18 units would calculate baseAmount = 3, so splitting causes a one-third payment reduction.",
+        "For a larger listing, the buyer repeats the split over many chunks and accumulates the rounding difference; each chunk is processed independently by _handleTransfers()."
+      ],
+      "lens": "adversarial",
+      "judge_note": ""
+    },
+    {
+      "title": "Referral reward is calculated backwards and never transferred",
+      "severity": "medium",
+      "location": "SecondSwap_Marketplace.sol:478-492",
+      "description": "The code labels referralFeeCost as the referral reward, but calculates buyerFeeTotal minus the referral allocation: buyerFeeTotal - (baseAmount * bfee * referralFee()) / (BASE * BASE). With the default referralFee of 1000, this reports approximately 90% of the buyer fee rather than the configured 10%. In addition, no transfer is made to _referral; the fee collector receives the full buyerFeeTotal plus sellerFeeTotal.",
+      "impact": "Referrers receive no on-chain reward, while Purchased.referralReward reports an amount inconsistent with the configured referral percentage. If an off-chain distributor relies on the event, a buyer using a second account as referral can claim an inflated reward, causing overpayment; otherwise the configured referral allocation is retained by the fee collector.",
+      "exploit_steps": [
+        "Set or retain the default buyer fee of 250 basis points and referral fee of 1000 basis points.",
+        "A buyer purchases from a public listing and supplies a distinct attacker-controlled address as _referral.",
+        "For a baseAmount of 10000, buyerFeeTotal is 250, but referralFeeCost is calculated as 250 - 25 = 225 instead of the configured 25 reward.",
+        "The marketplace transfers all 250 buyer-fee units to feeCollector and transfers nothing to the referral address.",
+        "The resulting Purchased event reports referralReward = 225, which can be exploited by any external event-based reward process or otherwise demonstrates that the referral allocation is not honored."
+      ],
+      "lens": "adversarial",
+      "judge_note": ""
+    }
+  ]
+}

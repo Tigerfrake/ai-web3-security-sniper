@@ -13,6 +13,13 @@ import os
 import re
 
 from openai import OpenAI
+import asyncio
+
+from openai import AsyncOpenAI
+
+# How many calls may be in flight at once. Raise it if your provider allows,
+# lower it if you hit rate limits. Override with LUCID_CONCURRENCY in .env.
+_MAX_CONCURRENCY = int(os.environ.get("LUCID_CONCURRENCY", "4"))
 
 # The model we call. It is OpenAI-compatible, so any provider that speaks the
 # same API works. Swap this one string to change models — that is the whole
@@ -21,7 +28,8 @@ from openai import OpenAI
 # OpenAI-compatible gateway, so the same code works with any such provider.
 # This is a real, public model — the one the baseline in this course was
 # actually run with, through the Requesty gateway (see .env.example).
-MODEL = "openai/gpt-5.6-luna"
+# MODEL = "openai/gpt-5.6-luna"
+MODEL = os.environ.get("LUCID_MODEL", "openai/gpt-5.6-luna")
 
 
 def _client() -> OpenAI:
@@ -31,6 +39,10 @@ def _client() -> OpenAI:
 
     If you point lucid at a non-OpenAI but OpenAI-compatible provider, set
     OPENAI_BASE_URL too and the client routes there instead of api.openai.com.
+
+    max_retries: the SDK retries connection errors, 429s and 5xx responses
+    with exponential backoff, so one rate-limit blip doesn't kill a run.
+    timeout: high-effort reasoning calls over a big codebase can take minutes.
     """
     api_key = os.environ.get("OPENAI_API_KEY")
     if not api_key:
@@ -38,10 +50,11 @@ def _client() -> OpenAI:
             "OPENAI_API_KEY is not set. Copy .env.example to .env and add your "
             "key there — run.py loads .env automatically on startup."
         )
+    kwargs = {"api_key": api_key, "max_retries": 5, "timeout": 600.0}
     base_url = os.environ.get("OPENAI_BASE_URL")
     if base_url:
-        return OpenAI(api_key=api_key, base_url=base_url)
-    return OpenAI(api_key=api_key)
+        kwargs["base_url"] = base_url
+    return OpenAI(**kwargs)
 
 
 def complete(system: str, user: str, json_mode: bool = True) -> str:
@@ -147,3 +160,64 @@ def extract_json(text: str) -> dict:
             pass
 
     raise ValueError(f"Could not parse JSON from model reply:\n{text[:500]}")
+
+
+# --- Async: run many model calls in parallel (used by lenses, judge, ...) ----
+# Same request settings as complete() above; keep the two in sync if you tune
+# one. The only addition is `reasoning_effort`, so cheap calls can dial it down.
+
+def _async_client() -> AsyncOpenAI:
+    """Async twin of _client(): same key, base URL, retries and timeout."""
+    sync = _client()  # reuses the key check and OPENAI_BASE_URL handling
+    return AsyncOpenAI(
+        api_key=sync.api_key,
+        base_url=sync.base_url,
+        max_retries=5,
+        timeout=600.0,
+    )
+
+
+async def acomplete(
+    system: str,
+    user: str,
+    json_mode: bool = True,
+    reasoning_effort: str = "high",
+) -> str:
+    """Async version of complete(): one system + one user message, reply text."""
+    kwargs = {
+        "model": MODEL,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "temperature": 0.3,
+        "reasoning_effort": reasoning_effort,
+    }
+    if json_mode:
+        kwargs["response_format"] = {"type": "json_object"}
+
+    async with _async_client() as client:
+        completion = await client.chat.completions.create(**kwargs)
+
+    if completion.choices[0].finish_reason == "length":
+        raise RuntimeError(
+            "The model's reply was truncated (it hit the output-token limit), "
+            "so the JSON is incomplete."
+        )
+    return completion.choices[0].message.content or ""
+
+
+async def gather_limited(coros, limit: int | None = None) -> list:
+    """Run coroutines in parallel, at most `limit` at a time.
+
+    Returns results in the same order as the input. A call that fails comes
+    back as the Exception object instead of raising, so one failed lens can't
+    throw away the others - the caller checks `isinstance(r, Exception)`.
+    """
+    sem = asyncio.Semaphore(limit or _MAX_CONCURRENCY)
+
+    async def _run(coro):
+        async with sem:
+            return await coro
+
+    return await asyncio.gather(*(_run(c) for c in coros), return_exceptions=True)

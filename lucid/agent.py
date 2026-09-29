@@ -319,7 +319,11 @@ def find_bugs_loop(codebase: str, context: str, rounds: int = 5) -> list[Finding
                 codebase=codebase, context=context
             )
 
-        raw = llm.complete(SYSTEM_PROMPT, user_prompt, json_mode=True)
+        try:
+            raw = llm.complete(SYSTEM_PROMPT, user_prompt, json_mode=True)
+        except Exception as err:  # noqa: BLE001 - keep earlier rounds' findings
+            print(f"[round failed, keeping findings so far: {err}]")
+            continue
 
         try:
             data = llm.extract_json(raw)

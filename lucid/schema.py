@@ -54,3 +54,13 @@ class Finding(BaseModel):
     exploit_steps: list[str] = Field(
         description="Concrete, ordered steps to trigger the bug."
     )
+
+    lens: str = Field(
+        default="",
+        description="Which lens found it (filled in by lenses.py, not by the model).",
+    )
+
+    judge_note: str = Field(
+        default="",
+        description="The judge's verdict notes (filled in by judge.py, not by the model).",
+    )
