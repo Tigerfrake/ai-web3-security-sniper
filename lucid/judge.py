@@ -38,13 +38,17 @@ JUDGE_USER_PROMPT_TEMPLATE = """\
 Below are {n} findings from independent reviewers, then the codebase.
 
 # Step 1 - cluster duplicates
-Two findings are duplicates only if they share the same root cause: fixing the \
-code once would fix both, even if they describe different impacts or exploit \
-stories. Different flaws in the same function are NOT duplicates. If one \
-finding bundles two distinct flaws, keep it as one cluster and name both in \
-`reason`. For each cluster pick `best`: the member with the most accurate, \
-complete, verifiable write-up (right location, right mechanism, concrete \
-exploit).
+Two findings are duplicates if the same fix (the same lines of code) would \
+address both, even if they describe different impacts or exploit stories, or \
+one is broader than the other. Different flaws that need different fixes are \
+NOT duplicates, even inside the same function. If a finding bundles several \
+flaws and other findings each report one of them, put ALL of them in ONE \
+cluster (a finding can only be in one cluster) and name every flaw in \
+`reason`. Prefer fewer, larger clusters over near-duplicates: before you \
+answer, compare the titles of your clusters and merge any two that describe \
+the same bug. For each cluster pick `best`: the member with the most \
+accurate, complete, verifiable write-up (right location, right mechanism, \
+concrete exploit).
 
 # Step 2 - verify
 Check the best member's claim against the actual code (use the cited lines and \
@@ -66,6 +70,11 @@ protocol's control (proxy left uninitialised, exotic token behaviour, an \
 unusual deployment mistake); or is cosmetic (events, naming).
 Downgrade to match these definitions; never rate above what the evidence \
 supports. When a precondition applies, state it in `condition`.
+If a cluster combines effects of different severity, rate it by the most \
+severe effect that is reachable WITHOUT a trusted-role mistake or an exotic \
+precondition, and mention the weaker effects in `reason`. A flaw that \
+triggers with ordinary parameters is not low just because a more extreme \
+input also breaks it.
 
 Think it through internally; do NOT include the reasoning in your output.
 
@@ -166,9 +175,9 @@ def judge(findings: list[Finding], codebase: str) -> tuple[list[Finding], list[d
             severity = str(c.get("severity", best.severity)).lower()
             if severity not in _SEVERITY_RANK:
                 severity = best.severity
-            note = f"{len(lenses) or 1} lens(es): {', '.join(lenses) or '?'}."
+            note = f"{len(lenses) or 1} pass(es): {', '.join(lenses) or '?'}."
             if condition:
-                note += f" Condition: {condition}."
+                note += f" Condition: {condition.rstrip('.')}."
             if reason:
                 note += f" {reason}"
             kept.append(
@@ -201,7 +210,9 @@ def main() -> None:
 
     path = Path(sys.argv[1])
     data = json.loads(path.read_text(encoding="utf-8"))
-    findings = [Finding(**f) for f in data["findings"]]
+    # A judged file keeps the pre-judge lens output in "raw_findings"; judging
+    # again always starts from that, never from already-merged findings.
+    findings = [Finding(**f) for f in (data.get("raw_findings") or data["findings"])]
     target = sys.argv[2] if len(sys.argv) > 2 else data["_meta"]["target"]
 
     print(f"Loading codebase from: {target}")
@@ -209,9 +220,12 @@ def main() -> None:
     print(f"Judging {len(findings)} finding(s)...\n")
     kept, rejected = judge(findings, codebase)
 
-    out = path.with_name(path.stem + "-judged.json")
+    # Judging a raw run -> <name>-judged.json; re-judging a judged run -> <name>-rejudged.json
+    suffix = "-rejudged" if path.stem.endswith("-judged") else "-judged"
+    out = path.with_name(path.stem + suffix + ".json")
     meta = dict(data["_meta"])
-    meta["mode"] = f"{meta.get('mode', '')}+judge"
+    base_mode = meta.get("mode", "").replace("-judged", "").replace("+judge", "")
+    meta["mode"] = f"{base_mode}-judged"
     meta["input_findings"] = len(findings)
     out.write_text(
         json.dumps(
@@ -219,6 +233,7 @@ def main() -> None:
                 "_meta": meta,
                 "findings": [f.model_dump() for f in kept],
                 "rejected": rejected,
+                "raw_findings": [f.model_dump() for f in findings],
             },
             indent=2,
         ),

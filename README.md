@@ -36,7 +36,7 @@ ownership (you own the wrapper).
 | Single pass | `agent.find_bugs` | One model call: codebase in, structured findings out. |
 | Context | `context.build_context` | A separate pass that writes down what each contract is supposed to guarantee. |
 | Loop | `agent.find_bugs_loop` | Context-aware hunting, repeated; each round is told what earlier rounds found. |
-| Lenses | `lenses.find_bugs_lenses` | Seven specialist passes run **in parallel** over the same code and context (accounting, lifecycle, access control, math/precision, external calls, admin/config, adversarial). Each finding is tagged with the lens that found it. |
+| Lenses | `lenses.find_bugs_lenses` | Seven specialist lenses (accounting, lifecycle, access control, math/precision, external calls, admin/config, adversarial), each run several times (`LUCID_SAMPLES`, default 2) **in parallel** over the same code and context. Because the model is sampled, repeated passes find different bugs; the union recovers what a single pass misses. Each finding is tagged with the lens pass that found it (e.g. `accounting#2`). |
 | Judge | `judge.judge` | One pass that merges duplicate findings, checks claims against the code, and sets severity with a fixed rubric. Rejected findings are saved with a reason, never silently dropped. |
 
 ## Layout
@@ -83,6 +83,7 @@ model all resolve.
 | `OPENAI_BASE_URL` | no | plain OpenAI | Any OpenAI-compatible gateway (Requesty, OpenRouter, ...). Delete the line to use api.openai.com. |
 | `LUCID_MODEL` | no | `openai/gpt-5.6-luna` | Model id to call. |
 | `LUCID_CONCURRENCY` | no | `4` | How many model calls may run in parallel (used by the lenses). Lower it if your provider rate-limits you. |
+| `LUCID_SAMPLES` | no | `2` | How many times each lens is run. Cost scales linearly (7 lenses x samples). Set to `1` for a cheap single pass; raise it for more coverage. For one run only: `LUCID_SAMPLES=1 python -m lucid.run --lenses`. |
 
 `.env` is git-ignored. Never commit it, and never share a zip or folder that
 contains it — it holds your key.
@@ -98,9 +99,9 @@ that scans code makes **real, paid API calls**.
 | `python -m lucid.run` | Single pass over the default target (bundled SecondSwap). | 1 |
 | `python -m lucid.run --context` | Build the protocol context, then one context-aware hunt. | 2 |
 | `python -m lucid.run --loop` | Context + 5-round exclusion loop. `--loop 3` sets the round count. | 1 + rounds |
-| `python -m lucid.run --lenses` | **Full pipeline:** context, then 7 parallel lenses, then the judge. Saves the raw and the judged results. | 9 |
-| `python -m lucid.run --lenses --no-judge` | Lenses only: raw, un-merged output. | 8 |
-| `python -m lucid.judge runs/<raw>.json` | Re-judge a saved raw lens run without paying for the lenses again. | 1 |
+| `python -m lucid.run --lenses` | **Full pipeline:** context, then 7 lenses x `LUCID_SAMPLES` passes in parallel, then the judge. Saves one judged file. | 2 + 7 x samples (16 by default) |
+| `python -m lucid.run --lenses --no-judge` | Lenses only: raw, un-merged output. | 1 + 7 x samples (15 by default) |
+| `python -m lucid.judge runs/<file>.json` | Re-judge a saved lens run (raw or already judged) without paying for the lenses again. | 1 |
 
 Add a directory to scan your own contracts instead of the bundled target,
 e.g. `python -m lucid.run path/to/contracts --lenses`. For `lucid.judge`, pass
@@ -120,14 +121,15 @@ files in `target/runs/`:
   "findings": [ { "title": "...", "severity": "...", "location": "...",
                   "description": "...", "impact": "...", "exploit_steps": ["..."],
                   "lens": "accounting, lifecycle", "judge_note": "..." } ],
-  "rejected": [ { "finding": { }, "members": [3, 7], "reason": "..." } ] }
+  "rejected": [ { "finding": { }, "members": [3, 7], "reason": "..." } ],
+  "raw_findings": [ { } ] }
 ```
 
 | Mode in the filename | Produced by |
 |---|---|
 | `plain`, `context`, `loopN` | The single-pass, context, and loop commands. |
-| `lenses` | The raw lens findings (saved before the judge runs, so a judge failure never loses them). |
-| `lenses-judged` | The final, judged result. `lens` lists every lens that reported the bug; `judge_note` records the verdict, any precondition, and the reason. `rejected` holds what the judge threw out, with reasons. |
+| `lenses` | Raw, un-merged lens findings. This is the final file only with `--no-judge`; in a normal `--lenses` run it exists briefly as a checkpoint (so a crash mid-judge can't lose a paid run) and is deleted once the judged file is written. |
+| `lenses-judged` | The final, judged result, in one file. `lens` lists every lens that reported the bug; `judge_note` records the verdict, any precondition, and the reason. `rejected` holds what the judge threw out, with reasons. `raw_findings` keeps everything the lenses reported before judging, so this file alone is enough to re-judge. |
 
 The judge sees only one call's worth of context, so treat a rejection as a
 suggestion: skim the `rejected` list before trusting it.
@@ -137,6 +139,8 @@ suggestion: skim the `rejected` list before trusting it.
 - **Lenses:** edit the `LENSES` dict in `lucid/lenses.py`. Each lens is just a
   short prompt, so adding, removing, or sharpening one is a one-line change.
 - **Judge rubric:** edit the "Step 3 - severity" section of the prompt in
-  `lucid/judge.py`. Re-run `python -m lucid.judge runs/<raw>.json` to see the
-  effect on a saved run for the price of one call.
+  `lucid/judge.py`. Re-run `python -m lucid.judge runs/<file>.json` to see the
+  effect on a saved run for the price of one call (re-judging a judged file
+  writes `...-rejudged.json` and always starts from its `raw_findings`).
 - **Parallelism:** raise or lower `LUCID_CONCURRENCY` in `.env`.
+- **Coverage vs. cost:** `LUCID_SAMPLES` trades money for recall. Single runs vary a lot in which bugs they find, so judge a change to the pipeline over several runs, not one.

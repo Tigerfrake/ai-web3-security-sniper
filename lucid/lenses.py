@@ -12,12 +12,20 @@ Merging duplicates is the judge's job (next step), not this file's.
 """
 
 import asyncio
+import os
 
 from pydantic import ValidationError
 
 from . import llm
 from .agent import SYSTEM_PROMPT
 from .schema import Finding
+
+# How many times each lens is run. The model is sampled (temperature > 0), so
+# two runs of the same lens find different bugs; running a lens several times
+# and merging the results recovers bugs a single pass happens to miss. Costs
+# scale linearly: 7 lenses x 2 samples = 14 lens calls. Override with
+# LUCID_SAMPLES in .env (or for one run: LUCID_SAMPLES=1 python -m lucid.run ...).
+_DEFAULT_SAMPLES = int(os.environ.get("LUCID_SAMPLES", "2"))
 
 # name -> what this lens hunts for. Edit these freely: they are just prompts.
 LENSES: dict[str, str] = {
@@ -144,8 +152,14 @@ If you find nothing you can back with evidence, return {{"findings": []}}.
 """
 
 
-async def _run_lens(name: str, focus: str, codebase: str, context: str) -> list[Finding]:
-    """One lens = one model call. Raises on API/parse failure (caught by the caller)."""
+async def _run_lens(
+    name: str, focus: str, codebase: str, context: str, tag: str
+) -> list[Finding]:
+    """One lens pass = one model call. Raises on API/parse failure (caught by the caller).
+
+    `tag` is the label stored on each finding: the lens name, plus "#<sample>"
+    when a lens is run more than once.
+    """
     prompt = LENS_USER_PROMPT_TEMPLATE.format(
         lens_name=name, focus=focus, context=context, codebase=codebase
     )
@@ -157,44 +171,56 @@ async def _run_lens(name: str, focus: str, codebase: str, context: str) -> list[
         try:
             finding = Finding(**item)
         except (ValidationError, TypeError) as err:
-            print(f"[lens {name}: skipped a malformed finding] {err}")
+            print(f"[lens {tag}: skipped a malformed finding] {err}")
             continue
-        finding.lens = name  # remember which lens found it
+        finding.lens = tag  # remember which lens pass found it
         findings.append(finding)
     return findings
 
 
 async def _find_bugs_lenses(
-    codebase: str, context: str, names: list[str]
+    codebase: str, context: str, names: list[str], samples: int
 ) -> list[Finding]:
+    jobs = [(n, k) for n in names for k in range(1, samples + 1)]
+
+    def tag(n: str, k: int) -> str:
+        return n if samples == 1 else f"{n}#{k}"
+
     results = await llm.gather_limited(
-        [_run_lens(n, LENSES[n], codebase, context) for n in names]
+        [_run_lens(n, LENSES[n], codebase, context, tag(n, k)) for n, k in jobs]
     )
     all_findings: list[Finding] = []
-    for name, result in zip(names, results):
+    for (n, k), result in zip(jobs, results):
         if isinstance(result, Exception):
-            print(f"[lens {name} failed, skipping it: {result}]")
+            print(f"[lens {tag(n, k)} failed, skipping it: {result}]")
             continue
-        print(f"[lens {name}: {len(result)} finding(s)]")
+        print(f"[lens {tag(n, k)}: {len(result)} finding(s)]")
         all_findings.extend(result)
     return all_findings
 
 
 def find_bugs_lenses(
-    codebase: str, context: str, lenses: list[str] | None = None
+    codebase: str,
+    context: str,
+    lenses: list[str] | None = None,
+    samples: int | None = None,
 ) -> list[Finding]:
-    """Run every lens in parallel and return all findings, tagged by lens.
+    """Run every lens (several times each) in parallel; return all findings, tagged.
 
     Args:
         codebase: the concatenated .sol source (see codebase.load_codebase).
         context:  the output of context.build_context(codebase).
         lenses:   names from LENSES to run; default is all of them.
+        samples:  passes per lens; default is LUCID_SAMPLES (2).
 
-    A lens that fails (API error, truncated reply, unparseable JSON) is
-    reported and skipped - it never throws away the other lenses' findings.
+    A pass that fails (API error, truncated reply, unparseable JSON) is
+    reported and skipped - it never throws away the other passes' findings.
     """
     names = list(lenses or LENSES)
     unknown = [n for n in names if n not in LENSES]
     if unknown:
         raise ValueError(f"Unknown lens(es): {unknown}. Available: {list(LENSES)}")
-    return asyncio.run(_find_bugs_lenses(codebase, context, names))
+    n_samples = samples or _DEFAULT_SAMPLES
+    if n_samples < 1:
+        raise ValueError("samples must be at least 1")
+    return asyncio.run(_find_bugs_lenses(codebase, context, names, n_samples))

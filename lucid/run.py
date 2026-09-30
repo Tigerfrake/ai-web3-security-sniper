@@ -102,6 +102,7 @@ def _save_run(
     codebase: str,
     mode: str,
     rejected: list[dict] | None = None,
+    raw_findings: list[Finding] | None = None,
 ) -> Path:
     """Write this run to runs/<timestamp>-<mode>.json, same shape as target/runs/*.json.
 
@@ -122,8 +123,13 @@ def _save_run(
         },
         "findings": [f.model_dump() for f in findings],
     }
+
     if rejected is not None:
         payload["rejected"] = rejected
+    if raw_findings is not None:
+        # Everything the lenses reported, before judging - so this one file is
+        # enough to re-judge later (python -m lucid.judge <this file>).
+        payload["raw_findings"] = [f.model_dump() for f in raw_findings]
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return path
 
@@ -140,6 +146,8 @@ def main() -> None:
     codebase = load_codebase(str(target))
 
     rejected: list[dict] | None = None
+    raw_findings: list[Finding] | None = None
+    raw_saved: Path | None = None
 
     if use_lenses:
         mode = "lenses"
@@ -149,14 +157,15 @@ def main() -> None:
         print("Running lenses in parallel...\n")
         findings = find_bugs_lenses(codebase, context)
 
-        # Save the raw lens output first: if the judge misbehaves, or you want to
-        # tune its prompt, you can re-judge this file (python -m lucid.judge)
-        # without paying for the lenses again.
+        # Checkpoint the raw lens output first, so a crash during judging can't
+        # lose a paid run. It is deleted once the final file (which embeds the
+        # same raw findings) is written, leaving a single file.
         raw_saved = _save_run(findings, target, codebase, "lenses")
-        print(f"Saved raw lens findings to: {raw_saved}\n")
+        print(f"Checkpoint saved (removed after judging): {raw_saved}\n")
 
         if use_judge and findings:
             print(f"Judging {len(findings)} finding(s)...\n")
+            raw_findings = list(findings)
             findings, rejected = judge(findings, codebase)
             mode = "lenses-judged"
             print(f"Judge kept {len(findings)}, rejected {len(rejected)}.\n")
@@ -183,9 +192,11 @@ def main() -> None:
     findings.sort(key=lambda f: _SEVERITY_RANK.get(f.severity, 99))
 
     if mode == "lenses":
-        saved = raw_saved  # judge was skipped: the raw file above is the result
+        saved = raw_saved  # judge was skipped: the checkpoint is the result
     else:
-        saved = _save_run(findings, target, codebase, mode, rejected)
+        saved = _save_run(findings, target, codebase, mode, rejected, raw_findings)
+        if raw_saved is not None:
+            raw_saved.unlink(missing_ok=True)  # the final file supersedes it
     print(f"Saved run to: {saved}\n")
 
     if not findings:
