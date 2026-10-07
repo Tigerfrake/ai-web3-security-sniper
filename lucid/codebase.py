@@ -11,13 +11,17 @@ line number, so when the model cites `file:line` that number is real and a
 reader can verify it — evidence discipline starts at the input.
 """
 
+import os
 from pathlib import Path
+# Optional hard limit, OFF by default (0 = no limit). Set LUCID_MAX_CHARS in
+# .env if you want lucid to refuse anything bigger than that. The real ceiling
+# is the model's context window: if a prompt is too big, the API rejects the
+# call and you get a clear error - nothing is silently truncated.
+MAX_CHARS = int(os.environ.get("LUCID_MAX_CHARS", "0"))
 
-# A safety rail. If the concatenated code is bigger than this, we stop instead
-# of silently sending a giant (and expensive, maybe over-limit) prompt. For a
-# small protocol like our target this is comfortably enough; raise it when you
-# point lucid at something larger.
-MAX_CHARS = 400_000
+# Above this size we still run, but warn: every model call sends the whole
+# codebase, so cost is high and attention is spread thin.
+WARN_CHARS = 300_000
 
 
 def load_codebase(path: str) -> str:
@@ -66,12 +70,20 @@ def load_codebase(path: str) -> str:
         block = f"// FILE: {rel}\n{numbered}\n"
 
         total += len(block)
-        if total > MAX_CHARS:
+        if MAX_CHARS and total > MAX_CHARS:
             raise ValueError(
-                f"Codebase exceeds {MAX_CHARS:,} chars after adding {rel}. "
-                "Raise MAX_CHARS or scan fewer files. (Later modules split big "
-                "codebases up instead of sending them whole.)"
+                f"Codebase exceeds LUCID_MAX_CHARS={MAX_CHARS:,} after adding {rel}. "
+                "Raise or unset LUCID_MAX_CHARS, or scan fewer files."
             )
         parts.append(block)
+
+    if total > WARN_CHARS:
+        print(
+            f"[warning] Codebase is {total:,} chars (~{total // 4:,} tokens). Every "
+            "model call sends all of it, so a run is expensive and the model's "
+            "attention is spread thin; the API will reject prompts larger than "
+            "the model's context window. Consider pointing lucid at a narrower "
+            "folder.\n"
+        )
 
     return "\n".join(parts)

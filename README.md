@@ -83,6 +83,7 @@ model all resolve.
 | `OPENAI_BASE_URL` | no | plain OpenAI | Any OpenAI-compatible gateway (Requesty, OpenRouter, ...). Delete the line to use api.openai.com. |
 | `LUCID_MODEL` | no | `openai/gpt-5.6-luna` | Model id to call. |
 | `LUCID_CONCURRENCY` | no | `4` | How many model calls may run in parallel (used by the lenses). Lower it if your provider rate-limits you. |
+| `LUCID_MAX_CHARS` | no | `0` (no limit) | Refuse codebases larger than this many characters. Off by default; lucid prints a warning above 300,000 characters instead, and the model API rejects prompts that exceed its context window. |
 | `LUCID_SAMPLES` | no | `2` | How many times each lens is run. Cost scales linearly (7 lenses x samples). Set to `1` for a cheap single pass; raise it for more coverage. For one run only: `LUCID_SAMPLES=1 python -m lucid.run --lenses`. |
 
 `.env` is git-ignored. Never commit it, and never share a zip or folder that
