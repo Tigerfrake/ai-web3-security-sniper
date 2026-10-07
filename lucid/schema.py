@@ -17,6 +17,29 @@ from pydantic import BaseModel, Field
 # and forces the model to commit to how bad each bug is.
 Severity = Literal["critical", "high", "medium", "low"]
 
+class PoC(BaseModel):
+    """A drafted proof of concept for one finding (filled in by poc.py).
+
+    It is a DRAFT: the model writes it, nothing compiles or runs it. `warnings`
+    holds problems the harness spotted (e.g. the named test file does not
+    exist); `assumptions` holds what the model says it could not see.
+    """
+
+    placement: str = Field(
+        default="none",
+        description="existing_file (add to a test that exists), new_file (create "
+        "one), or none (could not be demonstrated as a test).",
+    )
+    path: str = Field(default="", description="Test file path, relative to the project root.")
+    contract: str = Field(default="", description="Test contract the code belongs to.")
+    instructions: str = Field(default="", description="Where exactly to paste or create it.")
+    imports: list[str] = Field(default_factory=list, description="Import lines to add.")
+    code: str = Field(default="", description="The test code (function(s), or a whole file).")
+    run_command: str = Field(default="", description="Command that runs just this test.")
+    assumptions: list[str] = Field(default_factory=list)
+    confidence: str = Field(default="low", description="low | medium | high (compiles as written).")
+    warnings: list[str] = Field(default_factory=list)
+
 
 class Finding(BaseModel):
     """One vulnerability the agent claims to have found.
@@ -63,4 +86,9 @@ class Finding(BaseModel):
     judge_note: str = Field(
         default="",
         description="The judge's verdict notes (filled in by judge.py, not by the model).",
+    )
+
+    poc: PoC | None = Field(
+        default=None,
+        description="Drafted proof of concept (filled in by poc.py, not by the model).",
     )
