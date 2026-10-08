@@ -30,6 +30,7 @@ from .codebase import load_codebase
 from .context import build_context
 from .judge import judge
 from .lenses import find_bugs_lenses
+from .report import write_report
 from .schema import Finding
 
 # Load KEY=VALUE pairs from a local .env file into the environment, so the
@@ -198,6 +199,9 @@ def main() -> None:
         if raw_saved is not None:
             raw_saved.unlink(missing_ok=True)  # the final file supersedes it
     print(f"Saved run to: {saved}\n")
+    if findings:
+        report = write_report(findings, rejected, target, saved, mode, llm.MODEL)
+        print(f"Report written to: {report}\n")
 
     if not findings:
         print("No findings returned.")
