@@ -1,0 +1,95 @@
+{
+  "_meta": {
+    "target": "/home/tigefrake/Documents/Web3/Contests/Cantina/v4lend/src",
+    "codebase_chars": 897731,
+    "mode": "loop5",
+    "model": "openai/gpt-5.6-luna"
+  },
+  "findings": [
+    {
+      "title": "Flash callback allows borrowers to bypass the self-liquidation restriction",
+      "severity": "high",
+      "location": "vault/liquidation/FlashloanLiquidator.sol:96-148",
+      "description": "uniswapV3FlashCallback accepts callbacks from any caller and never verifies that msg.sender is the flash-loan pool or that the callback corresponds to a prior liquidate() call. It decodes attacker-controlled FlashCallbackData, calls vault.liquidate() with the helper as both liquidator and collateral recipient, and then transfers the liquidation cost and all remaining proceeds to the arbitrary callback caller. The outer liquidate() function checks that the caller is not the loan owner, but that check is bypassed when the loan owner calls uniswapV3FlashCallback directly. The caller can pre-fund the helper with the liquidation cost; the callback returns that cost to msg.sender after the vault liquidation.",
+      "impact": "A borrower can liquidate its own unhealthy loan despite V4Vault explicitly rejecting the loan owner as liquidator and collateral recipient. The borrower can receive the liquidator proceeds and, where applicable, obtain the reserve-backed liquidation subsidy, causing protocol reserves or lenders to absorb the shortfall.",
+      "exploit_steps": [
+        "Obtain an unhealthy loan in a V4Vault and determine its current liquidation cost and collateral value.",
+        "Transfer the required vault asset liquidation cost to the FlashloanLiquidator contract.",
+        "As the loan owner, call uniswapV3FlashCallback directly with crafted FlashCallbackData containing the target tokenId, vault, liquidation cost, the attacker's address as liquidator, and zero or attacker-controlled swap parameters.",
+        "The helper calls vault.liquidate(); the vault sees the helper, not the borrower, as msg.sender and as params.recipient, so the borrower restriction passes.",
+        "The helper transfers the liquidation cost back to msg.sender and sends the remaining collateral balances to data.liquidator, recovering the collateral and any liquidation subsidy."
+      ],
+      "lens": "",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Remint migration resets hook fee checkpoints",
+      "severity": "medium",
+      "location": "hook/RevertHookMigrationActions.sol:260-347 (_migratePositionState) and hook/RevertHookActionBase.sol:134-146 (_copyPositionConfig)",
+      "description": "When automation state is migrated from an old position NFT to a replacement, the code copies configuration, swap protection, pending protocol fees, and the auto-leverage base tick, but never copies PositionState.lastCollect or PositionState.accumulatedActiveTime. _copyPositionConfig instead initializes the replacement's lastActivated to the current timestamp, and the vault migration path subsequently activates the replacement from a zeroed PositionState. HookFeeController.quoteProtocolFees and RevertHookAutoLendActions._accrueProtocolFee treat lastCollect == 0 as zero elapsed fee time, so the replacement's first collection incurs no time-weighted LP-fee charge regardless of how long the original position had been active.",
+      "impact": "A position owner can repeatedly perform an authorized range/remint migration and reset the hook's fee-accounting checkpoint. Fees collected from the replacement before its first checkpoint are not charged the configured time-weighted protocol fee, causing protocol-fee leakage and breaking the invariant that active-time accounting follows the position across token-ID migration.",
+      "exploit_steps": [
+        "Configure a position with a trigger-based hook automation mode and leave it active for a period while the configured hook LP-fee charge is nonzero.",
+        "Use an authorized remint path, such as hook auto-range, a tagged V4Utils range change, or a vault transform, so the old position is drained and a replacement NFT is created in the same hook and token pair.",
+        "Allow the replacement position to accrue LP fees.",
+        "Collect fees from the replacement before any later collection establishes lastCollect on the new token.",
+        "The migrated PositionState has lastCollect == 0 and accumulatedActiveTime == 0, so _accrueProtocolFee returns zero and no time-weighted protocol fee is taken from that collection."
+      ],
+      "lens": "",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Standalone AutoExit rejects debt-bearing native/WETH vault positions",
+      "severity": "medium",
+      "location": "automators/AutoExit.sol:175-189",
+      "description": "For a vault-owned exit, the code sets state.lendToken to Currency.wrap(vault.asset()) and only accepts the lend asset when it is exactly equal to token0 or token1. It does not treat WETH as an alias for the native currency. Consequently, a vault whose asset is WETH and whose V4 position uses native ETH as one pool currency is considered incompatible, even though the protocol's native-asset rules and RevertHook.validateVaultPosition explicitly support this representation.",
+      "impact": "Debt-bearing native/WETH positions cannot be exited through the standalone AutoExit automation path. When the trigger fires, the operation reverts after entering the vault transform, so the position remains open and the configured automation cannot settle debt or close the position.",
+      "exploit_steps": [
+        "Use a V4Vault whose lending asset is WETH and deposit a position from a pool whose currency0 is native ETH and whose other currency is an ERC20.",
+        "Configure the position in AutoExit with an active trigger and ensure the position has outstanding debt.",
+        "Have a registered operator call executeWithVault() after the trigger is reached.",
+        "AutoExit removes liquidity and then compares Currency.wrap(vault.asset()) (WETH) against the native currency and the ERC20.",
+        "The comparison fails at the native/WETH boundary, and AutoExit reverts with InvalidConfig instead of unwrapping WETH and repaying the debt."
+      ],
+      "lens": "",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Large valid AUTO_RANGE deltas can permanently consume the trigger without executing",
+      "severity": "medium",
+      "location": "shared/planning/AutoRangeLib.sol:49-55; hook/RevertHookPositionActions.sol:161-181",
+      "description": "AutoRangeLib.plan performs `newTickLower = baseTick + lowerTickDelta` and `newTickUpper = baseTick + upperTickDelta` as checked int24 arithmetic before applying the TickMath boundary clamps. The hook accepts int24-aligned deltas through configuration but does not ensure that these additions cannot overflow for future live ticks. When an accepted configuration uses a large delta, a later trigger can cause the addition to revert before any range change occurs. RevertHookExecution removes the position's trigger nodes before dispatching AUTO_RANGE and catches the failed delegatecall, so the revert does not roll back the consumed trigger or re-arm it.",
+      "impact": "An attacker able to move the pool to the configured trigger can cause a validly configured position's AUTO_RANGE action to fail and lose its trigger registration. The position remains without the intended automated range protection until the owner manually reconfigures it.",
+      "exploit_steps": [
+        "Create a position in a pool with a small tick spacing and configure AUTO_RANGE with an aligned upper delta close to the int24 maximum, for example `upperTickDelta = 8,388,600`, plus a finite upper range limit that causes an upper trigger to be registered.",
+        "Ensure the current tick is positive but below the trigger so that the configuration passes validation and the trigger is registered.",
+        "Move the pool price upward until the upper trigger is traversed. At dispatch time, `baseTick + upperTickDelta` exceeds `type(int24).max` and `AutoRangeLib.plan` reverts.",
+        "The hook has already popped the trigger and called `_removePositionTriggersWithConfig`; `_executePositionAction` catches the revert and emits `HookActionFailed` without restoring the trigger.",
+        "The position remains active in the NFT but no longer has the consumed AUTO_RANGE trigger, so future price movements do not automatically range it."
+      ],
+      "lens": "",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Fee recipient validation can be bypassed during controller deployment",
+      "severity": "medium",
+      "location": "hook/HookFeeController.sol:53-61,181-201",
+      "description": "The constructor validates the protocol fee recipient before the hook has deployed code. `_validateProtocolFeeRecipient` identifies the hook's PoolManager and PositionManager by static-calling getters on `hook`; when the hook is only a predicted address, `_hookAddressGetter` returns address(0) and the constructor permits the PositionManager as the recipient. The same recipient is rejected by `setProtocolFeeRecipient` after deployment, but the constructor path has no equivalent direct check.",
+      "impact": "If the controller is deployed with the V4 PositionManager as its initial protocol fee recipient, hook swap and auto-lend fees are sent to the PositionManager. The PositionManager's permissionless SWEEP functionality can then be called by any attacker to withdraw the accumulated protocol fees, causing permanent protocol-fee loss and potentially sweeping other balances held by the PositionManager.",
+      "exploit_steps": [
+        "Deploy the HookFeeController with `protocolFeeRecipient_` set to the V4 PositionManager address while the hook address has no deployed code yet.",
+        "Deploy the hook at the predicted address and wire it to the controller; the constructor validation has already accepted the invalid recipient.",
+        "Generate hook protocol fees through hook-managed swaps or auto-lend operations.",
+        "Call the PositionManager's permissionless SWEEP action for the fee currency, directing the PositionManager balance to the attacker.",
+        "The accumulated hook protocol fees are transferred to the attacker and cannot be recovered through the fee controller."
+      ],
+      "lens": "",
+      "judge_note": "",
+      "poc": null
+    }
+  ]
+}

@@ -18,6 +18,14 @@ from pydantic import ValidationError
 
 from . import llm
 from .agent import SYSTEM_PROMPT
+from .lens_texts import (
+    ARITHMETIC,
+    COVERAGE,
+    EDGE_CASE,
+    STATE_LIFECYCLE,
+    TEMPORAL_STALENESS,
+    TRUST_BOUNDARY,
+)
 from .schema import Finding
 
 # How many times each lens is run. The model is sampled (temperature > 0), so
@@ -87,6 +95,18 @@ LENSES: dict[str, str] = {
     ),
 }
 
+# Richer texts (adapted from the course's Module 3 specialists) replace three of
+# the short lens descriptions above and add two new lenses. See lens_texts.py.
+LENSES.update(
+    {
+        "lifecycle": STATE_LIFECYCLE,
+        "access_control": TRUST_BOUNDARY,
+        "math_precision": ARITHMETIC,
+        "temporal_staleness": TEMPORAL_STALENESS,
+        "edge_case_boundary": EDGE_CASE,
+    }
+)
+
 LENS_USER_PROMPT_TEMPLATE = """\
 Audit the following codebase through ONE specific lens and report the \
 vulnerabilities you find.
@@ -150,6 +170,13 @@ If you find nothing you can back with evidence, return {{"findings": []}}.
 # Codebase
 {codebase}
 """
+
+# Add the coverage instruction to every lens prompt, just before the evidence rules.
+LENS_USER_PROMPT_TEMPLATE = LENS_USER_PROMPT_TEMPLATE.replace(
+    "# Evidence discipline (required for every finding)",
+    COVERAGE + "\n\n# Evidence discipline (required for every finding)",
+    1,
+)
 
 
 async def _run_lens(
