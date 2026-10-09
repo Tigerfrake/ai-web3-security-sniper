@@ -1,0 +1,1613 @@
+{
+  "_meta": {
+    "target": "/home/tigefrake/Documents/Web3/Contests/Cantina/v4lend/src",
+    "codebase_chars": 897731,
+    "mode": "lenses-judged",
+    "model": "openai/gpt-5.6-luna"
+  },
+  "findings": [
+    {
+      "title": "Permissionless PoolManager unlock can force immediate automation without a satisfied trigger",
+      "severity": "high",
+      "location": "hook/RevertHookExecution.sol:216-241; hook/RevertHookImmediate.sol:117-142",
+      "description": "RevertHook.unlockCallback authenticates only that msg.sender is the PoolManager. Because PoolManager.unlock is permissionless, this does not prove that the hook itself initiated the unlock or identify the original caller. An attacker can supply IMMEDIATE_ACTION data containing any tokenId, trigger direction, and tick. _executeImmediateActionUnlocked consumes the supplied trigger using list.remove() without checking that the supplied tick exists, equals a currently satisfied trigger, or matches the live pool tick, then dispatches the action. AUTO_RANGE and AUTO_LEND are dispatched without any additional eligibility check; AUTO_EXIT only checks that the attacker-supplied tick equals the configured exit tick, not that the live tick has reached it. The downstream sidecars explicitly treat PoolManager as authorized in RevertHookActionBase._requireAuthorization, so the forged PoolManager context passes authorization.",
+      "impact": "Any attacker can prematurely execute configured range changes, auto-lend actions, or exits for another user's position. In particular, an auto-exit configured to swap on the trigger can be forced at an arbitrary price, causing an unauthorized conversion and potentially material user loss; a range change can also consume the configured automation and remint the position before its intended trigger.",
+      "exploit_steps": [
+        "A victim configures a position in RevertHook with AUTO_RANGE, AUTO_LEND, or AUTO_EXIT enabled and leaves the corresponding automation active.",
+        "The attacker calls the Uniswap V4 PoolManager.unlock() directly with data encoded as (UnlockAction.IMMEDIATE_ACTION, victimTokenId, direction, arbitraryTick). For AUTO_RANGE or AUTO_LEND, no valid trigger tick is required. For AUTO_EXIT, use the configured exit tick as arbitraryTick even though the pool's live tick has not reached it.",
+        "The PoolManager calls RevertHook.unlockCallback(), which accepts the call solely because msg.sender is the PoolManager.",
+        "RevertHook calls _executeImmediateActionUnlocked(), ignores the return value of _consumeImmediateTrigger(), and dispatches the configured action.",
+        "The action sidecar observes msg.sender == poolManager and passes _requireAuthorization(), then removes liquidity, swaps, lends, or remints the victim's position according to the stored configuration."
+      ],
+      "lens": "access_control#2",
+      "judge_note": "1 pass(es): access_control#2. Condition: Another user's position has an active immediate or trigger-based automation configuration. PoolManager.unlock is permissionless while the callback authenticates only PoolManager. An attacker can provide arbitrary token, direction, and tick data, consume no valid trigger, and dispatch range, lend, leverage, or exit actions for another position.",
+      "poc": null
+    },
+    {
+      "title": "Standalone AutoExit cannot repay WETH debt from native-ETH pool proceeds",
+      "severity": "medium",
+      "location": "automators/AutoExit.sol:175-189",
+      "description": "For vault-owned exits, `state.lendToken` is set directly to `Currency.wrap(vault.asset())`. The code only accepts the lend token when it exactly equals `token0` or `token1`. It does not apply the native-ETH/WETH alias used elsewhere in the system, so a vault lending WETH against a pool whose currency0 is native ETH is treated as an incompatible asset and the exit is skipped whenever debt is outstanding.",
+      "impact": "A valid debt-bearing native-ETH position backed by a WETH vault cannot be automatically exited through standalone `AutoExit`. At the configured trigger, the operator transaction reverts with `InvalidConfig`, leaving the position and debt in place and defeating the configured stop-loss or limit-order automation until the owner manually intervenes.",
+      "exploit_steps": [
+        "Configure a V4 vault whose ERC20 asset is WETH.",
+        "Deposit a native-ETH/token1 Uniswap V4 position into that vault and borrow against it.",
+        "Configure the position in standalone `AutoExit` with an active trigger and obtain the required vault transformation approval.",
+        "Move the pool to the configured exit tick and call `executeWithVault`.",
+        "At lines 177-184, `state.lendToken` is WETH while the pool currency is native ETH, so neither equality check passes.",
+        "Because the loan has debt, `AutoExit` reverts with `InvalidConfig` before debt repayment or proceeds distribution, and repeated operator attempts continue to fail."
+      ],
+      "lens": "accounting#1, adversarial#1",
+      "judge_note": "2 pass(es): accounting#1, adversarial#1. Condition: A vault lending WETH is used with a native-ETH pool and the position has debt. Standalone AutoExit compares the vault asset directly with the pool currencies and does not apply the native ETH/WETH alias. Such exits revert with InvalidConfig instead of repaying debt and exiting.",
+      "poc": null
+    },
+    {
+      "title": "Remint migration loses active-time and fee-collection checkpoints",
+      "severity": "medium",
+      "location": "hook/RevertHookMigrationActions.sol:_migratePositionState; hook/RevertHookActionBase.sol:_copyPositionConfig",
+      "description": "Both remint paths migrate configuration, swap protection, and pending protocol fees, but never migrate the source PositionState fields `lastCollect`, `accumulatedActiveTime`, or `lastActivated`. The old position is deactivated, while the replacement is activated with a fresh state. Consequently, HookFeeController.quoteProtocolFees() sees `lastCollect == 0` and/or no accumulated active time on the replacement and does not charge the time-weighted protocol fee for the first collection interval after the remint. The direct tagged-mint path also only checks that the replacement has zero liquidity, zero config, and zero swap protection; it does not verify that the replacement PositionState is unused, so an existing zero-liquidity NFT can contribute stale checkpoints to the migrated lifecycle.",
+      "impact": "Protocol fee revenue from the old position's active lifecycle is silently lost after a vault remint, auto-range remint, or tagged direct remint. If an existing empty NFT is used as the target, stale checkpoint data can instead cause fees to be calculated using activity from an unrelated prior lifecycle.",
+      "exploit_steps": [
+        "Configure hook automation on a position and allow it to remain active until `lastCollect` and active-time accounting are nonzero; perform at least one fee collection so `PositionState.lastCollect` is set.",
+        "Use an authorized vault transform, AutoRange remint, or tagged V4Utils/automator remint to replace the old NFT with a new NFT in the same hook and currency pair.",
+        "During migration, observe that `_migratePositionState` or `_copyPositionConfig` copies configuration but does not copy `lastCollect`, `accumulatedActiveTime`, or `lastActivated`.",
+        "Accrue fees on the replacement and perform its first collection. HookFeeController.quoteProtocolFees() reads the replacement's zero `lastCollect`/fresh active checkpoint and charges no time-weighted fee for the preceding lifecycle interval."
+      ],
+      "lens": "lifecycle#1, lifecycle#2",
+      "judge_note": "2 pass(es): lifecycle#1, lifecycle#2. Condition: A position with active-time or fee-collection history is reminted. Remint migration copies configuration, swap protection, and pending fees but not lastCollect, accumulatedActiveTime, or the active checkpoint. The replacement therefore starts a fresh accounting interval and can also retain stale target checkpoints.",
+      "poc": null
+    },
+    {
+      "title": "Direct flash-callback invocation bypasses the flash-loan and borrower checks",
+      "severity": "medium",
+      "location": "vault/liquidation/FlashloanLiquidator.sol:96-149",
+      "description": "uniswapV3FlashCallback accepts any caller and never verifies that msg.sender is the configured flashLoanPool or that a flash loan was initiated by liquidate(). The callback decodes caller-supplied data and directly invokes vault.liquidate(), using this helper as both the liquidator and collateral recipient. In the zero-cost liquidation branch, V4Vault permits liquidation without receiving any asset because liquidatorCost can be zero when fullValue <= debt * MAX_LIQUIDATION_PENALTY. The callback then forwards all received collateral to data.liquidator. This bypasses FlashloanLiquidator.liquidate()'s borrower check and the requirement that the liquidation be funded by a flash loan.",
+      "impact": "A loan owner can directly invoke the callback for an eligible zero-cost liquidation, have the vault erase the debt while paying the collateral to the helper, and receive the collateral through data.liquidator. This lets a borrower shed debt while retaining liquidation collateral and causes the protocol reserves or lenders to absorb the loss. Any caller can also perform such liquidations without supplying the intended flash-loan transaction.",
+      "exploit_steps": [
+        "Obtain or create a vault loan whose position is unhealthy, has positive liquidationValue, and has fullValue <= debt * MAX_LIQUIDATION_PENALTY_X32 / Q32, causing V4Vault to calculate liquidatorCost == 0.",
+        "Call FlashloanLiquidator.uniswapV3FlashCallback(0, 0, encodedData) directly, without calling liquidate() or receiving a callback from a Uniswap V3 pool.",
+        "Encode the target vault and tokenId, set liquidationCost to zero, set swap0.amountIn and swap1.amountIn to zero, and set liquidator to the caller.",
+        "The helper calls vault.liquidate() with itself as msg.sender and recipient; the vault's borrower checks do not identify the actual borrower because the caller is the helper contract.",
+        "The vault transfers the liquidation collateral to the helper, which forwards the token balances to data.liquidator."
+      ],
+      "lens": "access_control#2, external_calls#2, edge_case_boundary#2",
+      "judge_note": "3 pass(es): access_control#2, external_calls#2, edge_case_boundary#2. Condition: The helper is called directly or through an unrelated flash pool, with either a zero-cost eligible liquidation or balances available to the helper. uniswapV3FlashCallback does not verify the flash-loan pool, an active liquidation, or callback provenance. Caller-controlled data can therefore invoke vault liquidation through the helper, bypass the helper's borrower check, and sweep helper balances or liquidation proceeds.",
+      "poc": null
+    },
+    {
+      "title": "Repayment rounds debt shares down while charging the full asset amount",
+      "severity": "medium",
+      "location": "vault/V4Vault.sol:1254-1260",
+      "description": "When repaying by asset amount, `_repay` computes `shares = _convertToShares(amount, newDebtExchangeRateX96, Math.Rounding.Floor)` but leaves `assets = amount`. The vault therefore transfers the full requested amount from the borrower while burning debt shares worth strictly less than that amount whenever the conversion is not exact. The excess is retained by the vault without reducing debt, contrary to the expected asset/share conversion for repayment.",
+      "impact": "Borrowers and transformer-driven debt repayments overpay by the conversion remainder on every non-exact repayment. Repeated partial repayments can accumulate material losses for borrowers and inflate vault assets relative to outstanding debt.",
+      "exploit_steps": [
+        "Allow the vault's debt exchange rate to increase above Q96 through interest accrual.",
+        "Borrower calls `repay(tokenId, amount, false)` with an amount that is not exactly representable as debt shares at the current exchange rate and is less than the outstanding debt.",
+        "The vault transfers the full `amount` from the borrower but burns only `floor(amount * Q96 / debtExchangeRate)` shares.",
+        "Repeat the repayment in multiple chunks to accumulate the conversion remainders retained by the vault."
+      ],
+      "lens": "math_precision#1",
+      "judge_note": "1 pass(es): math_precision#1. Condition: The asset-to-share conversion for an asset-denominated repayment is not exact. _repay floors the burned debt shares while retaining the full requested asset amount. Borrowers can repeatedly overpay by the conversion remainder without receiving additional debt reduction.",
+      "poc": null
+    },
+    {
+      "title": "Chainlink normalization divides away precision before decimal scaling",
+      "severity": "medium",
+      "location": "oracle/V4Oracle.sol:773-780",
+      "description": "For tokens with more decimals than the reference token, `_normalizeChainlinkPrice` computes `FullMath.mulDiv(chainlinkPriceX96, Q96, chainlinkReferencePriceX96)` and only afterwards divides by `10 ** (feedConfig.tokenDecimals - referenceTokenDecimals)`. The mathematically correct operation is to include the decimal scale in the denominator before the division. The intermediate division floors away up to one full Q96 unit before the decimal scaling. For sufficiently small raw-unit prices, the returned price becomes zero even though the true normalized price is nonzero; near the threshold, the price can be materially understated.",
+      "impact": "Oracle reads can revert later due to division by a zero quote price, blocking valuation, borrowing, withdrawals, and liquidation. When the affected token is used as the quote asset and the rounded-down price remains nonzero, collateral values denominated in that token are overstated, potentially allowing excess borrowing and bad debt.",
+      "exploit_steps": [
+        "Configure a token with more decimals than the reference token, such as an 18-decimal token against a 6-decimal reference token.",
+        "Use a valid Chainlink price ratio small enough that the unscaled Q96 ratio is close to or below the decimal scaling factor; for a 12-decimal difference, a dollar price ratio around 1e-17 or lower is sufficient to produce a zero or heavily truncated normalized price.",
+        "Call `getPoolSqrtPriceX96` or `getValue` for a pool containing the token.",
+        "Observe that the normalized price is zero or materially below the correct `chainlinkPriceX96 * Q96 / (chainlinkReferencePriceX96 * scale)` result, causing oracle denial of service or inflated quote-token collateral values."
+      ],
+      "lens": "math_precision#1, edge_case_boundary#2",
+      "judge_note": "2 pass(es): math_precision#1, edge_case_boundary#2. Condition: The token/reference decimal relationship and price are such that the intermediate normalized ratio loses significant precision. Chainlink normalization divides after an intermediate floor rather than retaining the decimal scale in the denominator. Valid low-value high-decimal assets can normalize to zero or be materially understated, causing valuation failures or incorrect collateral values.",
+      "poc": null
+    },
+    {
+      "title": "Percentage fees are rounded down independently on every collection",
+      "severity": "medium",
+      "location": "hook/RevertHookAutoLendActions.sol:463-475; hook/HookFeeController.sol:76-80; hook/RevertHookAutoLendActions.sol:239-245; hook/RevertHookSwapActions.sol:218-246",
+      "description": "Fee calculations use integer floor division for each individual operation and carry no fractional remainder. Examples include `gain * autoLendFeeBps() / 10000`, `grossFees * active * _lpFeeBps / (10000 * elapsed)`, and `amount * feeBps / 10000`. A caller can split value across enough collections or small swaps so that every individual fee rounds to zero, while the fee calculated on the same aggregate amount in one operation would be nonzero.",
+      "impact": "The protocol can lose a material portion of hook LP-fee, auto-lend-yield, and hook swap-fee revenue through repeated small operations. The loss compounds for low-decimal assets and positions that collect fees frequently.",
+      "exploit_steps": [
+        "Configure a nonzero hook LP fee, for example 100 basis points, and activate a position.",
+        "Accrue small LP-fee amounts, such as 99 raw units per interval.",
+        "Before the fee balance accumulates to the next fee unit, repeatedly collect the fees through fee-only liquidity operations.",
+        "Each collection calculates `99 * 100 / 10000 == 0`, so no protocol fee is charged.",
+        "Compare this with allowing 9,900 raw units to accrue and collecting once, which would charge 99 raw units; repeat the split collection pattern to avoid the fee across many intervals."
+      ],
+      "lens": "math_precision#1",
+      "judge_note": "1 pass(es): math_precision#1. Condition: Users or keepers split collections or swaps into sufficiently small repeated operations. Fee computations floor each operation independently and carry no fractional remainder. Repeated small collections or swaps can therefore avoid fees that would be charged on the aggregate amount.",
+      "poc": null
+    },
+    {
+      "title": "First LP-fee collection permanently skips the time-weighted protocol fee",
+      "severity": "medium",
+      "location": "hook/RevertHookAutoLendActions.sol:211-245; hook/HookFeeController.sol:64-80",
+      "description": "The first fee collection after activation sets `lastCollect` to the current timestamp but calculates no fee because `feeTime` is forced to zero when `lastCollect == 0`. In `_accrueProtocolFee`, lines 222-228 set `feeTime = 0` for the first collection and immediately return `(0, 0)`. The fee controller's view quote has the same condition at lines 71 and 76-80. Consequently, all LP fees collected during the position's initial active interval are exempt from the configured `lpFeeBps` charge.",
+      "impact": "A position owner can collect all fees accrued between activation and the first collection without paying the hook's configured protocol fee. This can be a substantial one-time protocol-revenue loss, especially when positions remain active for a long period before their first collection.",
+      "exploit_steps": [
+        "Configure and activate a position with a nonzero hook `lpFeeBps`.",
+        "Leave the position active while it accrues LP fees; `positionStates[tokenId].lastCollect` remains zero.",
+        "Trigger the first fee collection or liquidity operation that invokes `takeProtocolFees` with a positive `feeDelta`.",
+        "Observe that `feeTime == 0`, `_accrueProtocolFee` returns zero, and no protocol fee is taken from the accrued fees.",
+        "Subsequent collections are charged normally only after `lastCollect` has been initialized."
+      ],
+      "lens": "math_precision#2",
+      "judge_note": "1 pass(es): math_precision#2. Condition: The first fee collection occurs after the position has accrued active time. When lastCollect is zero, _accrueProtocolFee sets feeTime to zero, resets the checkpoints, and returns no fee. The entire initial active interval is consequently exempt from the configured LP protocol fee.",
+      "poc": null
+    },
+    {
+      "title": "Per-second interest-rate truncation can make borrowing and lending interest permanently zero",
+      "severity": "medium",
+      "location": "vault/InterestRateModel.sol:56-84",
+      "description": "Annual rate parameters are truncated to per-second Q64 rates in `setValues` using integer division (`baseRatePerYearX64 / YEAR_SECS`, `multiplierPerYearX64 / YEAR_SECS`, and `jumpMultiplierPerYearX64 / YEAR_SECS`). The utilization slope is then multiplied by this already-truncated per-second rate and divided by Q64 again at lines 77-81. At sufficiently low utilization, `utilizationRateX64 * multiplierPerSecondX64 / Q64` floors to zero. `V4Vault` applies the returned per-second rate directly over elapsed time, so a zero result is not recovered by later accrual and the intended annual interest is permanently lost.",
+      "impact": "A low-utilization vault can charge zero borrow interest and distribute zero supply interest despite a nonzero configured annual multiplier. Borrowers receive an interest-free period while lenders permanently lose the corresponding interest; the loss can be material when the vault has very large cash relative to debt.",
+      "exploit_steps": [
+        "Configure the model with a zero base rate, a nonzero annual multiplier such as `Q64` (100%), and a kink above the observed utilization.",
+        "Fund the vault with cash `C` and create debt `D` such that `D / (C + D) < 1 / YEAR_SECS`; these values are representable with ordinary uint256 balances and configured vault limits.",
+        "Call `getRatesPerSecondX64(C, D)` and observe that `utilizationRateX64 * multiplierPerSecondX64 / Q64` rounds to zero, producing a zero borrow rate and zero supply rate.",
+        "Leave the debt outstanding for a year and trigger vault interest accrual; `_calculateGlobalInterest` multiplies the zero returned rate by elapsed time, so neither exchange rate increases.",
+        "Repay or withdraw after the accrual period; the borrower paid no intended slope interest and lenders received none."
+      ],
+      "lens": "math_precision#2",
+      "judge_note": "1 pass(es): math_precision#2. Condition: Utilization and configured slope rates are low enough for the per-second fixed-point multiplication to floor to zero. The model stores per-second rates using integer division and then independently floors utilization times the slope. A nonzero annual multiplier can therefore produce a zero per-second borrow and supply rate for low-utilization vaults.",
+      "poc": null
+    },
+    {
+      "title": "Liquidity planner divides fixed-point price factors before multiplying by liquidity",
+      "severity": "medium",
+      "location": "shared/math/LiquidityCalculator.sol:1000-1015 and 1075-1099",
+      "description": "The quadratic liquidity-balancing solvers truncate a Q96 price factor before applying liquidity. In the token0-to-token1 solver, `(MAX_FEE_PIPS * state.sqrtLower) / FEE_DIFF` is evaluated before `FullMath.mulDiv(liquidity, ..., Q96)` at line 1005. The token1-to-token0 solver performs the same ordering with `(MAX_FEE_PIPS * sqrtPrice) / FEE_DIFF` at line 1076. The mathematically correct operation must retain the fractional fixed-point factor until after multiplication by liquidity. The intermediate floor loses up to one sqrt-price unit, which is then amplified by `liquidity / Q96`; narrow ranges and large liquidity can turn that into a material token amount.",
+      "impact": "Hook-managed auto-range, auto-collect, and auto-leverage operations can execute a materially mis-sized balancing swap. The resulting position is minted with an incorrect token ratio, causing unnecessary swap fees, reduced liquidity, or residual imbalance. RevertHook same-pool actions do not impose an independent output floor that would recover this planner error.",
+      "exploit_steps": [
+        "Create a V4 pool with a nonzero fee and an in-range, narrow-tick-spacing position with sufficiently large liquidity.",
+        "Choose balances that select either the token1-to-token0 or token0-to-token1 quadratic branch and use a fee for which `MAX_FEE_PIPS * sqrtLower` or `MAX_FEE_PIPS * sqrtPrice` is not divisible by `FEE_DIFF`.",
+        "Invoke a RevertHook action that calls `calculateSamePool`, such as auto-range or auto-collect compounding.",
+        "The solver floors the fixed-point factor before multiplying by liquidity, producing a root based on a lower-precision coefficient.",
+        "The action executes the returned swap amount; compare it with a full-precision calculation and observe the resulting excess swap or residual imbalance, with the user bearing the additional swap cost or reduced liquidity."
+      ],
+      "lens": "math_precision#2",
+      "judge_note": "1 pass(es): math_precision#2. Condition: The analytic planner operates on narrow ranges or large liquidity values where the fixed-point truncation is amplified. The quadratic liquidity solvers divide a fixed-point price factor before multiplying by liquidity. The lost fractional precision can materially mis-size balancing swaps and leave automation with an incorrect token ratio.",
+      "poc": null
+    },
+    {
+      "title": "Hook fee policy changes retroactively reprice already-accrued yield",
+      "severity": "medium",
+      "location": "hook/HookFeeController.sol:setLpFeeBps, setAutoLendFeeBps, quoteProtocolFees; hook/RevertHookAutoLendActions.sol:_processLendingGain",
+      "description": "quoteProtocolFees computes the time-weighted LP fee using the current _lpFeeBps for all gross fees collected since lastCollect, and _processLendingGain computes the yield fee using the current autoLendFeeBps for the entire recorded lending gain. Neither setter settles or checkpoints existing positions before changing the rate.",
+      "impact": "A fee increase can confiscate a larger share of LP fees or ERC4626 yield that accrued before the change; a fee decrease causes protocol under-collection. Live positions do not retain the fee terms that applied when their yield was generated.",
+      "exploit_steps": [
+        "Configure an active hook position and perform an initial collection so lastCollect is populated.",
+        "Allow additional LP fees to accrue, or deposit funds into a hook auto-lend vault and allow yield to accrue.",
+        "Before collection or redemption, call setLpFeeBps or setAutoLendFeeBps with a materially different rate.",
+        "Collect the LP fees or redeem the auto-lend shares.",
+        "Observe that the new rate is applied to the whole uncollected interval or the whole recorded lending gain, including value generated before the setter call."
+      ],
+      "lens": "admin_config#1, admin_config#2, temporal_staleness#2",
+      "judge_note": "3 pass(es): admin_config#1, admin_config#2, temporal_staleness#2. Condition: Governance changes LP or auto-lend fee rates while positions have uncheckpointed accrual. The hook applies the current fee rate to the entire uncollected LP-fee or lending-yield interval rather than the rate in effect when it accrued. A change can therefore retroactively overcharge users or under-collect protocol fees.",
+      "poc": null
+    },
+    {
+      "title": "Interest-rate changes are applied retroactively to all unaccrued debt and lender balances",
+      "severity": "medium",
+      "location": "vault/InterestRateModel.sol:setValues and vault/V4Vault.sol:_calculateGlobalInterest",
+      "description": "V4Vault applies the currently configured interest-rate model to the entire interval since lastExchangeRateUpdate. InterestRateModel.setValues can change the model without first forcing every vault to accrue at the old rates. Consequently, the next vault interaction calculates interest for the elapsed period using the new base rate, multipliers, kink, and jump rate, even though those parameters were not in effect during that period. The code comment in InterestRateModel explicitly acknowledges that changing values applies retroactively, but the contract does not enforce an accrual-before-update sequence.",
+      "impact": "A governance rate change can overcharge borrowers and over-credit lenders for time before the change, or undercharge borrowers and under-credit lenders after a rate reduction. The accounting result depends on which party interacts after the configuration change rather than on the rate actually applicable during each elapsed interval.",
+      "exploit_steps": [
+        "Set up a vault with outstanding debt and/or lender shares, and let time pass after the vault's last exchange-rate update.",
+        "Before any state-changing vault interaction accrues that interval, call InterestRateModel.setValues with materially different rates.",
+        "Call any vault function that invokes _updateGlobalInterest, such as borrow, repay, deposit, withdraw, or liquidation.",
+        "V4Vault._calculateGlobalInterest reads the new model parameters and applies them to the full elapsed interval, including the period before setValues was called."
+      ],
+      "lens": "admin_config#1, admin_config#2, temporal_staleness#1, temporal_staleness#2",
+      "judge_note": "4 pass(es): admin_config#1, admin_config#2, temporal_staleness#1, temporal_staleness#2. Condition: Governance changes the shared interest model before connected vaults accrue their outstanding intervals. V4Vault later applies the newly configured model to all time since lastExchangeRateUpdate. Rate changes are consequently retroactive across every connected vault and can overcharge borrowers or underpay lenders.",
+      "poc": null
+    },
+    {
+      "title": "Admin executor denial revokes paid auction or lease rights without compensation",
+      "severity": "medium",
+      "location": "hook/HookAuctionController.sol:setExecutorDenied() and HookLeaseController.sol:setExecutorDenied()",
+      "description": "The denylist is checked on every beforeSwap, but denying an active executor does not refund its auction bid or lease rent. For a lease, rent accounting continues even though the denied executor receives no discount.",
+      "impact": "A winning auction executor can lose the remainder of a paid-for epoch without compensation. An active lessee can continue paying rent and lose its discount until exit, while its price deposit and accrued rent remain locked in the lease.",
+      "exploit_steps": [
+        "Admit an executor and let it win an auction epoch or start a solvent lease.",
+        "Have the controller owner call setExecutorDenied(executor, true) while the epoch or lease is still active.",
+        "Have the executor call PoolManager.swap through the configured pool; beforeSwap no longer returns the discounted fee.",
+        "For a lease, continue until exitLease(); rent is accrued normally and no refund is made for the period during which the discount was denied."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "1 pass(es): admin_config#1. Condition: Governance denies an executor while it has an active auction bid or lease. Denylisting removes the executor's discount but does not refund the auction bid or stop lease rent accrual. A user can therefore lose paid-for rights without compensation through an administrator action.",
+      "poc": null
+    },
+    {
+      "title": "Collateral-factor reductions apply retroactively and can force-liquidate existing loans",
+      "severity": "medium",
+      "location": "vault/V4Vault.sol:setTokenConfig and _checkLoanIsHealthy",
+      "description": "setTokenConfig overwrites collateralFactorX32 for a token without grandfathering existing loans or applying a transition period. _checkLoanIsHealthy calculates every live loan's collateral value using the current minimum factor of its two tokens.",
+      "impact": "Lowering a factor, including setting it to zero, can immediately make previously healthy loans unhealthy and expose them to permissionless liquidation. Borrowers can lose collateral solely because a governance configuration change was applied retroactively.",
+      "exploit_steps": [
+        "Create a healthy loan whose collateral contains token X.",
+        "The owner calls setTokenConfig(X, 0, ...) or lowers X's collateral factor substantially.",
+        "Call loanInfo for the existing loan; its collateralValue is recalculated using the new factor and may fall below debt.",
+        "A third-party liquidator calls liquidate and receives the configured liquidation share of the now-underwater position."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "1 pass(es): admin_config#2. Condition: Governance lowers a collateral factor while loans relying on the previous factor remain active. Health checks use the current token factors for existing loans, so a reduction can immediately make previously healthy positions liquidatable. This is a trusted-admin action that can directly harm borrowers.",
+      "poc": null
+    },
+    {
+      "title": "Borrowers can self-liquidate through an intermediary and capture the liquidation subsidy",
+      "severity": "medium",
+      "location": "vault/V4Vault.sol:917-924 and vault/V4Vault.sol:1445-1490",
+      "description": "The borrower check only rejects `msg.sender == loanOwner` and `params.recipient == loanOwner`. A borrower can deploy or use an intermediary contract, which becomes both the liquidation caller and collateral recipient while remaining controlled by the borrower. The liquidation formula intentionally charges a discounted `liquidatorCost` when `fullValue < debt * (1 + MAX_LIQUIDATION_PENALTY)`, with the difference funded by reserves or lenders. The vault therefore treats a borrower-controlled intermediary as an independent liquidator and pays it the liquidation spread.",
+      "impact": "A borrower can deliberately let a position become liquidatable, self-liquidate it through a second address, have the debt removed, and recover the collateral while paying less than its realized value. The resulting spread is paid by protocol reserves and, once reserves are exhausted, by lenders. The flash-loan helper does not prevent this: the borrower can call it through an intermediary, causing the helper to be the vault caller and the intermediary to receive the final reward.",
+      "exploit_steps": [
+        "Borrow against a position and control a separate intermediary contract or account.",
+        "Allow the position to become unhealthy while retaining positive liquidation value, for example with `fullValue` below `debt * 1.10`.",
+        "Have the intermediary call `FlashloanLiquidator.liquidate`, or directly call `V4Vault.liquidate` after funding the liquidation cost, with the intermediary as `params.recipient`.",
+        "The direct checks pass because neither `msg.sender` nor `params.recipient` equals the recorded loan owner.",
+        "The vault computes a discounted `liquidatorCost`, deletes the borrower debt, and transfers the liquidation collateral to the intermediary.",
+        "Withdraw the collateral and liquidation reward from the intermediary; the reserve-funded discount is the borrower's profit and protocol/lender loss."
+      ],
+      "lens": "adversarial#1, adversarial#2",
+      "judge_note": "2 pass(es): adversarial#1, adversarial#2. Condition: A borrower controls a second account or intermediary, and the loan enters the reserve-subsidized liquidation branch. The vault blocks only the direct owner and recipient addresses. A borrower can transfer the loan to a controlled address, liquidate through it, and capture collateral while the reserve subsidy covers part of the debt.",
+      "poc": null
+    },
+    {
+      "title": "Removing one partially popped trigger deletes other positions' triggers",
+      "severity": "medium",
+      "location": "hook/lib/TickLinkedList.sol:278-293",
+      "description": "`_removeFromTickMapping` determines whether a tick is empty using `length - 1 == startIndex` after swapping the last array element into the removed slot. If the active region has at least two entries and the first active entry is removed, the new array length minus one equals `startIndex`, so the function incorrectly returns `empty = true` even though the swapped entry remains active. `remove` then deletes the entire token array and unlinks the tick at lines 173-177, silently discarding the other positions registered at that tick.",
+      "impact": "An attacker can cause another position's automation trigger to be permanently removed from the linked list. The affected position remains configured but its auto-exit, auto-range, auto-lend, or auto-leverage trigger will not execute until the owner manually reconfigures it. This can leave a position unmanaged while the market is beyond its intended trigger.",
+      "exploit_steps": [
+        "Create at least 34 positions whose configurations register the same trigger tick, placing the attacker's positions before the victim's position in the tick array.",
+        "Move the pool across that tick. The hook's `_MAX_EXECUTIONS_PER_SWAP` limit pops only 32 entries, leaving at least two active entries with `tokenIdStart` greater than zero.",
+        "Ensure the first remaining active entry is an attacker-controlled position and the next entry is the victim's position.",
+        "From the owner of the first remaining attacker position, disable or reconfigure its automation. `_removePositionTriggersWithConfig` calls `TickLinkedList.remove` for the shared tick.",
+        "`_removeFromTickMapping` swaps the victim ID into the removed slot but incorrectly reports the tick as empty. `remove` deletes the entire array and unlinks the tick.",
+        "The victim's trigger is now absent from the trigger list and will not be dispatched by future swaps."
+      ],
+      "lens": "adversarial#1",
+      "judge_note": "1 pass(es): adversarial#1. Condition: At least two active token IDs share a tick and the first active entry is removed. _removeFromTickMapping reports the tick empty when the post-pop length equals startIndex, even if a swapped active entry remains. The linked-list node is then deleted and other positions lose their automation trigger.",
+      "poc": null
+    },
+    {
+      "title": "Trigger linked lists have unbounded gas growth",
+      "severity": "medium",
+      "location": "hook/lib/TickLinkedList.sol:38-65, 97-149, 254-297; hook/RevertHookTriggers.sol:316-340",
+      "description": "Trigger registration and traversal use storage arrays and linked-list walks with no protocol-level bound. _addToTickMapping scans every active token ID at a tick, _unlinkTick scans every initialized tick when removing a node, and searchFirstAfter always starts at the list head and walks until it reaches the requested cursor. Any position owner can add another trigger-bearing position, so the number of token IDs per tick and initialized ticks in a pool can grow indefinitely.",
+      "impact": "An attacker willing to create and configure many positions can make trigger registration, configuration changes, or afterSwap traversal exceed the block gas limit. Once a relevant list becomes too large, swaps that traverse it can revert from out-of-gas, preventing price movement and delaying or blocking unrelated users' automation and pool interactions.",
+      "exploit_steps": [
+        "Create many valid positions in the same pool and configure their trigger-bearing automation so that their lower or upper trigger is the same tick, or create positions with many distinct trigger ticks.",
+        "Each configuration calls RevertHookTriggers._addPositionTriggers(), which eventually performs an O(n) scan of the token ID array or linked-list insertion path.",
+        "After the list is sufficiently large, submit a swap that makes _afterSwap process that direction.",
+        "RevertHookCallbacks._afterSwap calls searchFirstAfter(), which traverses from the list head and may consume the entire transaction gas budget before reaching the cursor or trigger.",
+        "Repeat configurations or swaps remain unavailable until the attacker-controlled trigger collection is reduced."
+      ],
+      "lens": "adversarial#1, edge_case_boundary#1, edge_case_boundary#2",
+      "judge_note": "3 pass(es): adversarial#1, edge_case_boundary#1, edge_case_boundary#2. Condition: An attacker accumulates many trigger-bearing positions or many initialized trigger ticks in a pool. Trigger registration and traversal use unbounded arrays and linked-list walks, while execution is capped per swap. Sufficiently large attacker-controlled lists can delay other automation or make configuration and swap paths exceed the block gas limit.",
+      "poc": null
+    },
+    {
+      "title": "AutoRange mints using a stale pool price after its rebalance swap",
+      "severity": "medium",
+      "location": "automators/AutoRange.sol:_executeRangeChange and _mintNewPosition",
+      "description": "_executeRangeChange snapshots state.sqrtPriceX96 from slot0 before collecting liquidity and before the optional external router swap. The swap at _executeRangeChange lines 180-197 can change the same position pool's price, because the supplied router data is not restricted to a different pool. _mintNewPosition then calls _calculateLiquidity using the stale state.sqrtPriceX96 rather than rereading slot0 after the swap. The mint therefore sizes liquidity against a price that may no longer be the price at which the replacement position is created.",
+      "impact": "A route that moves the position pool between the snapshot and mint causes the replacement range to be minted with incorrect liquidity sizing and token composition. The operation can leave materially more assets idle, underfund the intended replacement position, or fail to provide the expected range-management result even when swap and amount-minimum checks pass.",
+      "exploit_steps": [
+        "Configure a position for AutoRange and invoke execute with a nonzero amountIn and swapData that performs an exact-input swap through the position's own V4 pool or otherwise changes that pool's slot0 during the router call.",
+        "During _executeRangeChange, observe that state.sqrtPriceX96 is captured before the router swap.",
+        "Allow the router swap to move the pool price.",
+        "The contract calls _mintNewPosition with the pre-swap sqrtPriceX96; _calculateLiquidity computes the replacement liquidity from that stale price.",
+        "The PositionManager mints at the post-swap price, leaving the replacement position incorrectly sized and returning the resulting imbalance as leftovers."
+      ],
+      "lens": "temporal_staleness#1",
+      "judge_note": "1 pass(es): temporal_staleness#1. Condition: The operator-supplied rebalance route can move the same position pool before the replacement mint. AutoRange snapshots slot0 before the optional swap and reuses that price for liquidity sizing. If the swap changes the pool price, the replacement can be minted with an incorrect composition and liquidity amount.",
+      "poc": null
+    },
+    {
+      "title": "Vault assumes fee-on-transfer assets transfer the requested amount",
+      "severity": "low",
+      "location": "vault/V4Vault.sol:1166-1203, 1247-1289, 908-968",
+      "description": "The vault updates accounting using the requested asset amount without measuring the amount actually received. `_deposit` mints shares for `assets` after `safeTransferFrom` without checking the vault balance increase. `_repay` decreases debt shares based on `assets` even though the transfer can deliver less. `liquidate` similarly removes the full loan debt after transferring `liquidatorCost` from the liquidator without verifying the received amount. SafeERC20 only validates call success; it does not protect against fee-on-transfer tokens.",
+      "impact": "With a fee-on-transfer lending asset, deposits over-mint lender shares and dilute existing lenders. Borrowers can repay a nominal amount while the vault receives less, permanently forgiving more debt than was paid. Liquidations can likewise remove the full debt while the vault receives less liquidation payment, creating protocol bad debt. A token whose transfer fee is routed to the attacker can turn the repayment mismatch into direct borrower profit.",
+      "exploit_steps": [
+        "Deploy or configure a vault whose lending asset charges a transfer fee, or use an existing deployment with such an asset.",
+        "For the lender-loss path, deposit 100 asset units. The vault receives less than 100 but `_deposit` mints shares as if 100 were received.",
+        "For the debt-forgiveness path, create a collateralized loan and borrow 100 asset units.",
+        "Approve the vault for 100 and call `repay(tokenId, 100, false)`. The asset transfer charges its fee, but `_repay` burns debt shares corresponding to the full 100.",
+        "Alternatively, liquidate an unhealthy loan. `liquidate` transfers the nominal liquidation cost, receives less, and still cleans up the full debt record."
+      ],
+      "lens": "external_calls#1, external_calls#2",
+      "judge_note": "2 pass(es): external_calls#1, external_calls#2. Condition: The configured lending asset has fee-on-transfer or similarly non-standard transfer behavior. Vault accounting uses requested amounts rather than measured balance changes for deposits, repayments, and liquidations. Such tokens can cause over-minted shares, excessive debt forgiveness, or underfunded liquidations, but the issue requires exotic token behavior.",
+      "poc": null
+    },
+    {
+      "title": "Vault has no protection against rebasing lending assets",
+      "severity": "low",
+      "location": "vault/V4Vault.sol:1319-1328, 400-430, 1213-1244",
+      "description": "The vault records lender liabilities through share balances and exchange rates, but obtains available assets from the raw `asset.balanceOf(address(this))`. There is no non-rebasing-token restriction or adjustment when the asset balance changes independently of vault transfers. A negative rebase therefore reduces the vault's cash while lender share liabilities and outstanding debt remain unchanged.",
+      "impact": "A negative rebase can make lender claims and debt obligations exceed the vault's actual asset balance. Withdrawals and redemptions become partially unavailable or revert, and the loss is socialized across lenders. A positive or negative rebasing asset can also distort reserve and interest calculations because the balance change is treated as ordinary vault cash rather than an asset-supply event.",
+      "exploit_steps": [
+        "Configure the vault with an ERC20 whose balance rebases, and have lenders deposit assets and borrowers draw against collateral.",
+        "Trigger a negative rebase while the vault has outstanding lender shares or debt.",
+        "Call `maxWithdraw`, `maxRedeem`, or `withdraw` for a lender. The raw balance-based liquidity calculation is now lower than the share liability, so the lender cannot withdraw the amount represented by its shares.",
+        "The remaining lenders and the protocol absorb the balance shortfall; no vault accounting state records or compensates for the rebase."
+      ],
+      "lens": "external_calls#1",
+      "judge_note": "1 pass(es): external_calls#1. Condition: The lending asset undergoes a negative or otherwise balance-changing rebase. The vault values available cash from its raw token balance while lender liabilities and debt shares remain unchanged. A negative rebase can make claims exceed cash and cause withdrawals or redemptions to fail.",
+      "poc": null
+    },
+    {
+      "title": "Hook auto-lend custody accounting is incompatible with rebasing ERC4626 share tokens",
+      "severity": "low",
+      "location": "hook/RevertHookActionBase.sol:452-462 and hook/RevertHookAutoLendActions.sol:327-355, 501-512",
+      "description": "The hook reserves a nominal number of ERC4626 shares in `_custodiedShares`, while `_sweepableBalance` uses the live share-token balance minus that fixed reservation. If the ERC4626 share token rebases, the live balance can diverge from the recorded share count. Any positive rebase becomes an apparent unreserved balance and is swept to the beneficiary of whichever hook action next handles that pool currency; a negative rebase leaves the hook unable to redeem the recorded share amount.",
+      "impact": "A rebasing share-token gain belonging to existing auto-lend positions can be transferred to an unrelated position owner who triggers a hook action, while the original position retains only its nominal recorded shares. A negative rebase can make `redeem(state.autoLendShares, ...)` revert or return less than the recorded entitlement, locking or reducing users' auto-lend proceeds.",
+      "exploit_steps": [
+        "Configure an ERC4626 auto-lend vault whose share token has rebasing balances, and configure a hook position whose pool uses that share token as a currency.",
+        "Trigger auto-lend deposit so the hook records the returned shares in `autoLendShares` and increments `_custodiedShares[vault]` by that nominal amount.",
+        "Cause the share token to positively rebase, increasing the hook's live share balance without changing `_custodiedShares`.",
+        "Execute another hook action involving that currency, such as an auto-range or collection flow. `_sweepableBalance` treats the rebasing surplus as unreserved and sends it to that action's beneficiary.",
+        "The original auto-lend position later redeems only its recorded share amount and does not receive the surplus that was swept by the unrelated action."
+      ],
+      "lens": "external_calls#1",
+      "judge_note": "1 pass(es): external_calls#1. Condition: An ERC4626 share token used for auto-lend custody rebases. custodiedShares records a nominal share amount while sweep calculations use the live balance. Positive rebases can be treated as sweepable funds and negative rebases can make recorded shares unrecoverable; this depends on exotic rebasing behavior.",
+      "poc": null
+    },
+    {
+      "title": "Fee-on-transfer collateral can overcredit LiquidationEscrow and consume other beneficiaries' funds",
+      "severity": "low",
+      "location": "vault/V4Vault.sol:1389-1398",
+      "description": "When direct surplus delivery fails, `_payLiquidationProceeds` transfers `remainder` to `liquidationEscrow` and then calls `liquidationEscrow.credit(token, owner, remainder)`. It never checks how many tokens the escrow actually received. A fee-on-transfer or recipient-sensitive collateral token can cause the escrow to receive less than `remainder` while the escrow records the full amount as claimable.",
+      "impact": "The beneficiary's claim can become permanently unclaimable because the escrow lacks the credited amount. If the escrow has other claimable balances for the same token, the overcredited beneficiary can claim against those balances, draining funds belonging to other liquidation beneficiaries or causing their claims to revert.",
+      "exploit_steps": [
+        "Use a collateral token whose transfer to the escrow charges a transfer fee or otherwise delivers fewer tokens than requested, while transfer to the loan owner is rejected or otherwise causes `_tryTransfer` to fail.",
+        "Create or control a vault loan whose liquidation generates owner surplus in that token.",
+        "Liquidate the loan so `_payLiquidationProceeds` sends the owner surplus to `LiquidationEscrow`.",
+        "The escrow receives less than `remainder`, but `credit(token, owner, remainder)` records the full amount.",
+        "Claim the credited amount; the claim either reverts due to insufficient escrow balance or consumes tokens backing other beneficiaries' claims."
+      ],
+      "lens": "external_calls#2, adversarial#2",
+      "judge_note": "2 pass(es): external_calls#2, adversarial#2. Condition: Liquidation collateral is a fee-on-transfer token and the owner transfer falls back to LiquidationEscrow. The vault credits the escrow with the nominal remainder without checking the escrow's actual balance increase. The beneficiary's claim can then be underfunded or consume tokens backing other claims.",
+      "poc": null
+    },
+    {
+      "title": "Oracle zero tolerances can freeze valuation, repayment, and liquidation",
+      "severity": "low",
+      "location": "oracle/V4Oracle.sol:setMaxPoolPriceDifference() and setTokenConfig()",
+      "description": "setMaxPoolPriceDifference() accepts zero without validation. _loadPositionState() passes this value to _requireMaxDifference(), where any nonzero spot/oracle deviation causes a revert. setTokenConfig() likewise accepts maxFeedAge == 0, requiring a feed update in the current block for future reads.",
+      "impact": "A live pool with ordinary nonzero spot deviation becomes unvaluatable. V4Vault loanInfo(), health checks, repayment, borrowing, and liquidation can all revert until governance restores the parameter; a zero feed age can produce the same liveness failure on the next block.",
+      "exploit_steps": [
+        "Ensure a live collateral position's V4 spot price differs from its oracle-derived price by any positive amount.",
+        "Have the oracle owner call setMaxPoolPriceDifference(0).",
+        "Call V4Oracle.getValue(), V4Vault.loanInfo(), or a vault repay/liquidate operation for the position.",
+        "The oracle's deviation check reverts because the allowed difference is zero."
+      ],
+      "lens": "admin_config#1, admin_config#2",
+      "judge_note": "2 pass(es): admin_config#1, admin_config#2. Condition: A trusted administrator sets zero pool-price tolerance, zero feed age, or selects an oracle mode whose source is not configured. These setters permit configurations that make normal spot/oracle differences, next-block feed reads, or the selected source revert. The resulting valuation and vault-operation freeze requires an administrator misconfiguration rather than an attacker.",
+      "poc": null
+    },
+    {
+      "title": "Removing a live hook fee quoter bricks valuation of all positions using that hook",
+      "severity": "low",
+      "location": "oracle/V4Oracle.sol:setHookFeeQuoter and _feeObligation",
+      "description": "setHookFeeQuoter allows a nonzero hook's quoter to be set to address(0). For every hooked position, _feeObligation then reverts with HookFeeQuoterNotConfigured whenever the position is valued.",
+      "impact": "All live positions using the affected hook become unpriceable. Debt-bearing positions cannot be reliably checked or liquidated, and oracle-dependent vault operations fail, until the quoter is restored.",
+      "exploit_steps": [
+        "Deposit a position using a nonzero hook into V4Vault and configure its hook fee quoter.",
+        "The owner calls setHookFeeQuoter(theHook, address(0)) while the position remains live.",
+        "Call V4Oracle.getValue or V4Vault.loanInfo for the position.",
+        "The oracle reaches _feeObligation and reverts because the hook has no configured quoter."
+      ],
+      "lens": "admin_config#1, admin_config#2",
+      "judge_note": "2 pass(es): admin_config#1, admin_config#2. Condition: Governance clears the fee quoter for a nonzero hook. The oracle rejects every valuation of a position using that hook when its quoter is zero. This can freeze dependent operations, but only after a trusted administrator removes a required configuration.",
+      "poc": null
+    },
+    {
+      "title": "Removing a hook from the vault allowlist can orphan its automation during remint",
+      "severity": "low",
+      "location": "vault/V4Vault.sol:setHookAllowList and _migrateHookState",
+      "description": "_migrateHookState returns immediately when hookAllowList[oldHook] is false. The allowlist setter can disable an old hook while positions using it are still live. If such a position is later transformed into a replacement using another allowlisted hook, the vault moves the loan but skips the old hook's migration callback.",
+      "impact": "The replacement NFT receives no migrated configuration, swap protection, carried protocol-fee state, or triggers. The old token's state is left behind while the live loan is attached to the new token, so the replacement can lose its configured automation and protection.",
+      "exploit_steps": [
+        "Deposit a position using oldHook into the vault and configure active automation on oldHook.",
+        "The vault owner calls setHookAllowList(oldHook, false), while another replacement hook remains allowlisted.",
+        "Use an approved transformer to remint the position into a pool using the other hook.",
+        "During transform, _migrateHookState sees oldHook is no longer allowlisted and returns without calling oldHook.migrateVaultPosition.",
+        "The vault records the loan under the replacement token, but the replacement has no oldHook automation state or triggers."
+      ],
+      "lens": "admin_config#1, admin_config#2",
+      "judge_note": "2 pass(es): admin_config#1, admin_config#2. Condition: A live hook is removed from the vault allowlist before all positions using it are unwound. _migrateHookState returns without invoking the old hook when it is no longer allowlisted, leaving automation and carried state on the retired token during a later remint. The trigger is a trusted-admin configuration mistake.",
+      "poc": null
+    },
+    {
+      "title": "Fee recipients can be configured to contracts with no recovery path",
+      "severity": "low",
+      "location": "hook/HookFeeController.sol:setProtocolFeeRecipient(), HookAuctionController.sol:configurePool(), and HookLeaseController.sol:configurePool()",
+      "description": "Recipient validation rejects zero and several system addresses but does not require a recoverable recipient or provide a sweep/migration path. HookFeeController sends fees directly, while the auction and lease controllers credit protocolFeesAccrued under the configured recipient address and only that address can claim.",
+      "impact": "If governance configures a contract that cannot withdraw ERC20 tokens or call claimProtocolFees(), all future direct-send fees or pull-based protocol fees assigned to that address are permanently stranded. Changing the recipient only redirects future fees and does not recover the old balance.",
+      "exploit_steps": [
+        "Deploy or select a contract recipient that has no token withdrawal function and cannot call the controller's claim function.",
+        "Configure that address using setProtocolFeeRecipient() or as protocolFeeRecipient in an auction/lease pool configuration.",
+        "Generate hook swap, auto-lend, auction, or lease protocol fees.",
+        "Observe that direct fees are held by the recipient contract or pull fees are keyed to its address, with no controller recovery function available."
+      ],
+      "lens": "admin_config#1, admin_config#2",
+      "judge_note": "2 pass(es): admin_config#1, admin_config#2. Condition: A trusted administrator configures a contract fee recipient that cannot receive native ETH, hold tokens, or call the relevant claim function. Recipient setters do not establish a recovery or capability requirement. Direct-send fees can revert or become stuck, while pull-based auction and lease fees can accumulate under an address that cannot claim them.",
+      "poc": null
+    },
+    {
+      "title": "Vault registries are append-only and accept arbitrary non-vault addresses",
+      "severity": "low",
+      "location": "hook/RevertHookBase.sol:setVault() and vault/transformers/Transformer.sol:setVault()",
+      "description": "Both setters only set vaults[address] = true; neither validates that the address is an actual vault nor provides a removal path. Later owner-resolution and caller-validation code treats any registered address as an IVault and calls ownerOf(), transformedTokenId(), or transform() on it.",
+      "impact": "A mistaken registration of an EOA or unrelated contract permanently classifies positions held by that address as vault-owned. Hook configuration, auto-collection, position-owner resolution, and transformer execution can then revert, and the admin cannot repair the registry entry. The affected owner must move NFTs to another address as a workaround.",
+      "exploit_steps": [
+        "Have the hook or transformer owner call setVault(unrelatedAddress), where unrelatedAddress is an EOA or contract that does not implement the vault interface.",
+        "Hold a live position NFT at that address.",
+        "Call a path that resolves the position owner, such as RevertHook.setPositionConfig(), AutoCollect.autoCollect(), or an automator configuration path.",
+        "The code sees the address as a registered vault and performs an IVault call that reverts; because there is no unsetVault function, the classification cannot be removed."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "1 pass(es): admin_config#1. Condition: A trusted administrator registers an EOA or unrelated contract as a vault. Vault registries accept arbitrary addresses and cannot remove them. Later code may treat the address as an IVault and revert, but the condition is an administrator registration error.",
+      "poc": null
+    },
+    {
+      "title": "An unbounded recovery period can disable borrowing for years",
+      "severity": "low",
+      "location": "oracle/V4Oracle.sol:setRecoveryPeriod",
+      "description": "setRecoveryPeriod accepts any uint32 value without an upper bound. After an L2 sequencer restart, validateBorrow requires elapsed time to be at least recoveryPeriods[token] in _requireRecoveredToken.",
+      "impact": "Setting a large recovery period can prevent new borrowing and risk-increasing transformations for the affected token for up to approximately 136 years. This is a recoverable but protocol-wide denial of service for the token's collateral markets.",
+      "exploit_steps": [
+        "Have live positions or markets that use a token with an uptime-feed sequencer restart check.",
+        "The owner calls setRecoveryPeriod(token, type(uint32).max).",
+        "After a sequencer restart, attempt borrow or any operation that calls validateBorrow.",
+        "The oracle reverts with SourceNotRecovered until the configured period expires or governance changes the setting."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "1 pass(es): admin_config#2. Condition: A trusted administrator sets an excessively large recovery period. The uint32 recovery period is not bounded, so borrowing and risk-increasing actions can be disabled for decades. No unprivileged attacker can create this state.",
+      "poc": null
+    },
+    {
+      "title": "Liquidation eligibility and collateral sizing use different oracle snapshots",
+      "severity": "low",
+      "location": "vault/V4Vault.sol:liquidate and _sendPositionValue",
+      "description": "liquidate first reads live debt, fullValue, and collateralValue through _checkLoanIsHealthy and uses them to decide liquidation and calculate liquidationValue/liquidatorCost. It then performs the external asset transferFrom at lines 958-961 before calling _sendPositionValue. _sendPositionValue calls oracle.getLiquidityForValue again, which reloads the position, pool state, fees, and oracle sources. There is no snapshot binding the later liquidity sizing to the values used for the liquidation decision. If the vault asset implements a transfer callback, that callback can execute before _sendPositionValue and change a spot-based TWAP source, pool state, or fee state.",
+      "impact": "Under a reachable reentrant-token or spot-TWAP configuration, the liquidation can be authorized using one valuation and size the collateral payout using another. Depending on the direction of the change, this can over-liquidate collateral, leave insufficient collateral for the recorded debt settlement, or produce an economically incorrect liquidator/owner split.",
+      "exploit_steps": [
+        "Use a vault whose asset token performs a callback during transferFrom, and configure the oracle for a source that can change within the transaction, such as the explicitly permitted zero-second TWAP spot mode.",
+        "Call liquidate for a position that is unhealthy under the initial oracle read.",
+        "During the asset transferFrom at the start of liquidation, use the token callback to trade against the configured TWAP pool or otherwise alter the state used by the oracle.",
+        "After the callback returns, V4Vault calls _sendPositionValue, which invokes oracle.getLiquidityForValue using the changed state rather than the values used to compute liquidationValue.",
+        "The vault removes and distributes collateral according to the second valuation while retaining the first valuation's liquidation terms."
+      ],
+      "lens": "temporal_staleness#1",
+      "judge_note": "1 pass(es): temporal_staleness#1. Condition: The vault asset has a transfer callback or other reentrant behavior that changes oracle or pool state during liquidation. Liquidation decides eligibility before transferring the payment but reloads oracle and pool state when sizing the collateral payout. A callback-capable token can make those two valuations differ, but the exploit requires exotic token behavior.",
+      "poc": null
+    },
+    {
+      "title": "Q96 price conversion floors valid extreme ratios to zero",
+      "severity": "low",
+      "location": "oracle/V4Oracle.sol:_getReferenceTokenPriceX96/getPoolSqrtPriceX96 at lines 369-376 and _loadPositionState at lines 930-951",
+      "description": "The raw price ratio is converted with `FullMath.mulDiv(price0X96, Q96, price1X96)`, which floors before taking the square root. Any valid raw ratio below 1/Q96 becomes zero even though Uniswap's valid price domain extends down to approximately 2^-128. `getPoolSqrtPriceX96` then reverts because the computed sqrt price is below `MIN_SQRT_PRICE`, while position valuation clamps the same zero-derived sqrt price to `MIN_SQRT_PRICE`, materially changing the valuation.",
+      "impact": "Pools containing assets whose raw-unit price ratio is sufficiently small cannot be used by oracle-dependent automation, and position valuations can be systematically mispriced at the minimum tick boundary. This can cause incorrect collateral values, health checks, liquidation sizing, or permanent automation failures for otherwise valid low-value/high-decimal asset pairs.",
+      "exploit_steps": [
+        "Configure two supported tokens and feeds such that the normalized raw-unit price ratio is, for example, 2^-120, which is within Uniswap's valid price domain but below the Q96 conversion precision.",
+        "Call `getPoolSqrtPriceX96(token0, token1)` or trigger an automator path that uses it; the intermediate `mulDiv` returns zero and the function reverts with `SqrtPriceOutOfRange`.",
+        "Call `getValue` for a position in the same pair; `_loadPositionState` derives a zero price and clamps it to `MIN_SQRT_PRICE`, so the valuation is based on a different price than the configured oracle ratio."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "1 pass(es): edge_case_boundary#1. Condition: The oracle price ratio is an extreme valid value below the Q96 raw-unit threshold. The oracle floors the price ratio before taking its square root, so an extremely small nonzero ratio can become zero and either revert in pool-price reads or clamp valuation to the minimum price boundary.",
+      "poc": null
+    },
+    {
+      "title": "Interest-rate parameters can be permanently floored to zero",
+      "severity": "low",
+      "location": "vault/InterestRateModel.sol:setValues at lines 97-115",
+      "description": "Annual Q64 rate parameters are divided by `YEAR_SECS` using integer division and the floored values are stored permanently as per-second rates: `baseRatePerSecondX64 = baseRatePerYearX64 / YEAR_SECS`, and likewise for both multipliers. The function validates only upper bounds and accepts nonzero annual values smaller than `YEAR_SECS`, which all become zero.",
+      "impact": "A valid nonzero rate configuration can silently disable borrowing interest, supply interest, or both for every vault using the model until governance notices and updates the model. Borrowers can accrue no interest and lenders can receive no interest during the entire interval.",
+      "exploit_steps": [
+        "The model owner calls `setValues` with nonzero annual Q64 values below `YEAR_SECS`, for example `baseRatePerYearX64 = YEAR_SECS - 1`, `multiplierPerYearX64 = YEAR_SECS - 1`, and `jumpMultiplierPerYearX64 = YEAR_SECS - 1`.",
+        "All three stored per-second fields become zero due to integer division.",
+        "Create debt and supply in a vault using this model and advance time.",
+        "Calls to `getRatesPerSecondX64` and the vault's global-interest accrual return zero rates, so no interest is added until the configuration is corrected."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "1 pass(es): edge_case_boundary#1. Condition: Governance configures a nonzero annual rate smaller than YEAR_SECS in Q64 units. setValues divides annual parameters by YEAR_SECS and stores the floor, so sufficiently small nonzero annual rates become permanently zero until governance updates them.",
+      "poc": null
+    },
+    {
+      "title": "Auto-lend exact trigger boundaries are treated inconsistently",
+      "severity": "low",
+      "location": "automators/AutoLend.sol:_validateDepositTrigger at lines 471-480 and _validateWithdrawTrigger at lines 483-499",
+      "description": "The standalone auto-lend trigger checks use asymmetric strictness. A token0-side deposit requires `currentTick < tickLower - lowerTickZone`, so equality is rejected, while an upper-side deposit accepts equality with `>=`. For withdrawals, token0-lent positions accept equality at `tickLower - lowerTickZoneWithdraw`, but token1-lent positions reject equality at `tickUpper + upperTickZoneWithdraw` because of `if (currentTick >= ...) revert NotReady()`.",
+      "impact": "At the exact configured boundary, valid out-of-range or re-entry conditions are skipped depending on the side of the position. Capital can remain in the wrong strategy leg indefinitely while the price remains pinned at the boundary, causing missed LP exposure or delayed lending yield and making automation behavior dependent on a one-tick recross.",
+      "exploit_steps": [
+        "Configure an active auto-lend position with a zero or positive withdrawal zone and trigger it so token1 is lent.",
+        "Move the pool tick exactly to `tickUpper + upperTickZoneWithdraw`.",
+        "Call `withdraw`; `_validateWithdrawTrigger` reverts with `NotReady` even though the tick is exactly at the configured withdrawal boundary.",
+        "Likewise, for a token0-side deposit, place the tick exactly at `tickLower - lowerTickZone`; `deposit` rejects the transition because the lower check is strict."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "1 pass(es): edge_case_boundary#1. Condition: The pool tick remains exactly on one of the standalone AutoLend trigger boundaries. Deposit and withdrawal checks use inconsistent strict and inclusive comparisons on opposite sides. Automation can therefore be skipped at an exact boundary until the price crosses and recrosses by another tick.",
+      "poc": null
+    },
+    {
+      "title": "Oracle accepts the invalid MAX_SQRT_PRICE sentinel",
+      "severity": "low",
+      "location": "oracle/V4Oracle.sol:363-379",
+      "description": "getPoolSqrtPriceX96 rejects values greater than TickMath.MAX_SQRT_PRICE but accepts equality: `if (sqrtPriceX96 < MIN_SQRT_PRICE || sqrtPriceX96 > MAX_SQRT_PRICE)`. Uniswap's TickMath domain requires sqrtPriceX96 to be strictly less than MAX_SQRT_PRICE. When the derived oracle ratio produces exactly MAX_SQRT_PRICE, this function returns an invalid boundary value. Downstream callers such as RevertHookActionBase._validateSwapPoolPrice pass it to TickMath.getTickAtSqrtPrice(), whose valid upper bound is exclusive, causing the action or trigger path to revert.",
+      "impact": "A valid-looking boundary oracle configuration or price ratio can make oracle-based swap validation and automation paths revert. Depending on the caller, this can block hook-managed swaps, immediate actions, and trigger execution until the oracle ratio moves away from the exact boundary.",
+      "exploit_steps": [
+        "Configure token price sources whose normalized ratio makes _sqrtPriceX96FromPriceX96() return exactly TickMath.MAX_SQRT_PRICE.",
+        "Call V4Oracle.getPoolSqrtPriceX96() for that pair; the `>` check accepts the boundary and returns MAX_SQRT_PRICE.",
+        "Trigger a hook action or swap validation that calls RevertHookActionBase._validateSwapPoolPrice().",
+        "The validator calls TickMath.getTickAtSqrtPrice() with MAX_SQRT_PRICE, which is outside the strict valid domain and reverts, preventing the action."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "1 pass(es): edge_case_boundary#2. Condition: The derived oracle square-root price is exactly TickMath.MAX_SQRT_PRICE. getPoolSqrtPriceX96 accepts equality with the exclusive maximum sentinel, while downstream TickMath conversions reject it. This exact-boundary configuration can make oracle-based swap validation and automation revert.",
+      "poc": null
+    }
+  ],
+  "rejected": [
+    {
+      "finding": {
+        "title": "Native auto-lend withdrawals unwrap only net proceeds and strand the protocol fee",
+        "severity": "high",
+        "location": "hook/RevertHookAutoLendActions.sol:269-290 and 389-413",
+        "description": "For auto-lend positions whose lent token is native ETH, ERC4626 shares are actually redeemed for WETH. `_processLendingGain` returns `redeemedAmount` net of the protocol fee, but both `autoLendWithdraw` and `autoLendForceExit` call `NativeAssetLib.unwrapIfNative(weth, lendCurrency, redeemedAmount)` without including `protocolFee`. The subsequent `_sendLendingProtocolFee` receives `lendCurrency == address(0)` and attempts to transfer the protocol fee as native ETH, although the fee remains as WETH in the hook. With no unrelated ETH balance available, the transfer reverts. In `autoLendWithdraw`, this prevents re-entry and state cleanup; in `autoLendForceExit`, it prevents clearing the lending state and releasing the shares.",
+        "impact": "A native-ETH auto-lend position with positive yield and a nonzero auto-lend protocol fee cannot be withdrawn or force-exited through the hook. Its ERC4626 shares remain custodied and the position's exit path is effectively locked until governance changes the fee policy or otherwise supplies a recovery path.",
+        "exploit_steps": [
+          "Configure a RevertHook auto-lend vault for WETH and use it for the WETH alias of a native-ETH pool.",
+          "Configure a nonzero `autoLendFeeBps` and an auto-lend position whose lent token is the native pool currency (`address(0)`).",
+          "Trigger `autoLendDeposit`, causing the hook to store `autoLendToken == address(0)` while holding ERC4626 shares.",
+          "Allow the ERC4626 vault exchange rate to increase so redemption produces more assets than the recorded principal.",
+          "Call the position's `autoLendForceExit`, or trigger `autoLendWithdraw`.",
+          "The hook subtracts the protocol fee from the redeemed amount and unwraps only the net amount to ETH; `_sendLendingProtocolFee` then attempts to send the fee as ETH while it is still held as WETH, causing the transaction to revert and leaving the shares/state unchanged."
+        ],
+        "lens": "accounting#1",
+        "judge_note": "",
+        "poc": null
+      },
+      "members": [
+        1
+      ],
+      "reason": "The code does not strand the protocol fee: hook auto-lend withdrawal unwraps the gross redeemed amount, and force-exit ignores the net return while also unwrapping the gross amount before sending the fee."
+    },
+    {
+      "finding": {
+        "title": "Partial AutoLend redemption strands residual shares on the old NFT",
+        "severity": "medium",
+        "location": "automators/AutoLend.sol:withdraw()",
+        "description": "When `maxRedeem(address(this))` is below the recorded balance, `withdraw()` redeems only `sharesToRedeem` and leaves the residual in `lendStates[params.tokenId]`. If re-entry requires a new NFT, the function copies the configuration to `newTokenId` and transfers that new NFT to `posOwner`, but leaves the old NFT and its residual lending state owned by the AutoLend contract. The only recovery path for residual shares is `forceExit()`, which requires `IERC721(positionManager).ownerOf(tokenId) == msg.sender`; after this flow, the position owner is not the owner of the old token and therefore cannot call forceExit or change the old configuration.",
+        "impact": "A user's remaining ERC4626 shares can become dependent on the configured operator continuing to execute withdrawals. If the redemption limit never reaches the full balance, the operator is removed, or the position never again satisfies the withdrawal zone, the residual shares are inaccessible to the position owner and can be permanently locked.",
+        "exploit_steps": [
+          "Configure AutoLend on a non-vault position and execute `deposit()`, creating a lending state with outstanding shares.",
+          "Configure or encounter an ERC4626 withdrawal limit such that `maxRedeem(address(this)) < lendStates[tokenId].shares`.",
+          "Have an operator call `withdraw()` while the withdrawal trigger is satisfied. The function redeems only the permitted shares, mints a replacement NFT, retains the residual state under the old token ID, and transfers only the replacement NFT to the user.",
+          "Call `forceExit(oldTokenId)` as the position owner. It reverts because `ownerOf(oldTokenId)` is the AutoLend contract, not the user.",
+          "Disable or lose the operator, or keep the position outside the withdrawal zone. The residual shares remain recorded and custodied but no user-authorized lifecycle path can redeem or transfer them."
+        ],
+        "lens": "lifecycle#2",
+        "judge_note": "",
+        "poc": null
+      },
+      "members": [
+        5
+      ],
+      "reason": "The old NFT remains owned by the position owner, not AutoLend, when a residual redemption leaves state behind. forceExit authorizes the current NFT owner and can recover the residual shares."
+    },
+    {
+      "finding": {
+        "title": "Hook auto-lend force exit cannot recover non-redeemable ERC4626 shares",
+        "severity": "medium",
+        "location": "hook/RevertHookAutoLendActions.sol:autoLendForceExit at lines 269-290",
+        "description": "`autoLendForceExit` always calls `IERC4626(state.autoLendVault).redeem(shares, address(this), address(this))` for the entire recorded share balance. It does not check `maxRedeem`, handle a redemption limit, or transfer residual shares to the owner. A compliant ERC4626 vault may return `maxRedeem(address(this)) == 0` or less than the recorded balance and revert when the full amount is redeemed.",
+        "impact": "The position owner can be permanently unable to exit the hook's auto-lend position. The hook retains the ERC4626 shares, the lending state remains recorded, and remint migration is also blocked by `SharesOutstanding`. Vault cooldowns or permanent redemption restrictions therefore lock user funds.",
+        "exploit_steps": [
+          "Configure auto-lend and trigger `autoLendDeposit`, so the hook records shares and holds them on behalf of the position.",
+          "Cause the ERC4626 vault to impose a withdrawal limit or cooldown such that `maxRedeem(address(hook)) < recordedShares`, including the valid case where it is zero.",
+          "As the position owner, call `RevertHook.autoLendForceExit(tokenId)`.",
+          "The full-share `redeem` reverts, so the state is not cleared and no residual shares are transferred to the owner; repeat calls continue to fail while the restriction remains."
+        ],
+        "lens": "edge_case_boundary#1",
+        "judge_note": "",
+        "poc": null
+      },
+      "members": [
+        19,
+        52
+      ],
+      "reason": "The current force-exit implementation uses maxRedeem to redeem only currently available shares and transfers residual shares directly to the owner. It therefore does not require full redemption or strand shares behind a withdrawal limit."
+    }
+  ],
+  "raw_findings": [
+    {
+      "title": "Native auto-lend withdrawals unwrap only net proceeds and strand the protocol fee",
+      "severity": "high",
+      "location": "hook/RevertHookAutoLendActions.sol:269-290 and 389-413",
+      "description": "For auto-lend positions whose lent token is native ETH, ERC4626 shares are actually redeemed for WETH. `_processLendingGain` returns `redeemedAmount` net of the protocol fee, but both `autoLendWithdraw` and `autoLendForceExit` call `NativeAssetLib.unwrapIfNative(weth, lendCurrency, redeemedAmount)` without including `protocolFee`. The subsequent `_sendLendingProtocolFee` receives `lendCurrency == address(0)` and attempts to transfer the protocol fee as native ETH, although the fee remains as WETH in the hook. With no unrelated ETH balance available, the transfer reverts. In `autoLendWithdraw`, this prevents re-entry and state cleanup; in `autoLendForceExit`, it prevents clearing the lending state and releasing the shares.",
+      "impact": "A native-ETH auto-lend position with positive yield and a nonzero auto-lend protocol fee cannot be withdrawn or force-exited through the hook. Its ERC4626 shares remain custodied and the position's exit path is effectively locked until governance changes the fee policy or otherwise supplies a recovery path.",
+      "exploit_steps": [
+        "Configure a RevertHook auto-lend vault for WETH and use it for the WETH alias of a native-ETH pool.",
+        "Configure a nonzero `autoLendFeeBps` and an auto-lend position whose lent token is the native pool currency (`address(0)`).",
+        "Trigger `autoLendDeposit`, causing the hook to store `autoLendToken == address(0)` while holding ERC4626 shares.",
+        "Allow the ERC4626 vault exchange rate to increase so redemption produces more assets than the recorded principal.",
+        "Call the position's `autoLendForceExit`, or trigger `autoLendWithdraw`.",
+        "The hook subtracts the protocol fee from the redeemed amount and unwraps only the net amount to ETH; `_sendLendingProtocolFee` then attempts to send the fee as ETH while it is still held as WETH, causing the transaction to revert and leaving the shares/state unchanged."
+      ],
+      "lens": "accounting#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Standalone AutoExit rejects debt-bearing WETH collateral in native-ETH pools",
+      "severity": "medium",
+      "location": "automators/AutoExit.sol:_execute, lines 175-189",
+      "description": "The vault asset is assigned as `state.lendToken = Currency.wrap(vault.asset())`, and the debt-bearing compatibility check only accepts exact equality with `token0` or `token1`. For a native-ETH pool, `token0` is `Currency.wrap(address(0))`, while a normal ERC4626 vault asset is WETH. Although the protocol treats WETH as the native-ETH alias elsewhere, this check does not. A debt-bearing position therefore enters the `lendToken`-not-in-pool branch and reverts with `InvalidConfig()` instead of repaying debt and exiting.",
+      "impact": "Debt-bearing positions using a WETH lending vault against a native-ETH pool cannot be automatically exited. The automation cannot remove collateral and repay the loan, potentially leaving the position exposed to further price movement and preventing the configured exit strategy from functioning.",
+      "exploit_steps": [
+        "Create a V4Vault whose lending asset is WETH.",
+        "Deposit a position from a pool whose currency0 is native ETH (`address(0)`) and whose other currency is not WETH.",
+        "Borrow against the position so the loan has nonzero debt.",
+        "Configure the standalone AutoExit position and wait until its trigger is reached.",
+        "Call `executeWithVault` with an authorized operator.",
+        "The execution sets `state.lendToken` to WETH, sees that WETH is neither the native currency0 nor currency1, reads positive debt, and reverts at the compatibility check before debt repayment or exit."
+      ],
+      "lens": "accounting#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Remint migration drops active-time fee checkpoints",
+      "severity": "medium",
+      "location": "hook/RevertHookMigrationActions.sol:_migratePositionState; hook/RevertHookActionBase.sol:_migrateRemintedPosition",
+      "description": "Both vault remint migration and direct hook remint migration transfer configuration, swap protection, and pending protocol fees, but never transfer the source position's PositionState fields `lastCollect`, `accumulatedActiveTime`, or the active-time checkpoint represented by `lastActivated`. `_copyPositionConfig` instead initializes the replacement's `lastActivated` to the current timestamp when it is zero, while `_disablePosition(oldTokenId)` only deactivates the old record and leaves its accumulated accounting on the retired token. The new token therefore starts with a fresh fee interval and the active time accumulated since the previous collection is omitted.",
+      "impact": "The hook's time-weighted LP protocol fee is undercharged after any position remint. The protocol fee recipient permanently loses the fee attributable to the period between the old token's last collection and its remint; the old token's corresponding progress remains orphaned and is no longer used for the replacement position.",
+      "exploit_steps": [
+        "Configure a position with RevertHook automation and keep it active.",
+        "Perform a liquidity operation or fee collection so the old token's `lastCollect` checkpoint is initialized, then allow the position to remain active while protocol-fee-bearing LP fees accrue.",
+        "Trigger a remint through RevertHook auto-range, a tagged direct remint, or a registered-vault transform that replaces `oldTokenId` with `newTokenId`.",
+        "Observe that `_migratePositionState` or `_migrateRemintedPosition` copies the configuration but does not copy `positionStates[oldTokenId].lastCollect` or its active-time fields; the replacement is initialized with a new checkpoint at the remint time.",
+        "Collect fees from the replacement. `HookFeeController.quoteProtocolFees` and `takeProtocolFees` calculate only from the replacement's post-remint interval, so the pre-remint active interval is never charged."
+      ],
+      "lens": "lifecycle#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Remint migration loses active-time and fee-collection checkpoints",
+      "severity": "medium",
+      "location": "hook/RevertHookMigrationActions.sol:_migratePositionState; hook/RevertHookActionBase.sol:_copyPositionConfig",
+      "description": "Both remint paths migrate configuration, swap protection, and pending protocol fees, but never migrate the source PositionState fields `lastCollect`, `accumulatedActiveTime`, or `lastActivated`. The old position is deactivated, while the replacement is activated with a fresh state. Consequently, HookFeeController.quoteProtocolFees() sees `lastCollect == 0` and/or no accumulated active time on the replacement and does not charge the time-weighted protocol fee for the first collection interval after the remint. The direct tagged-mint path also only checks that the replacement has zero liquidity, zero config, and zero swap protection; it does not verify that the replacement PositionState is unused, so an existing zero-liquidity NFT can contribute stale checkpoints to the migrated lifecycle.",
+      "impact": "Protocol fee revenue from the old position's active lifecycle is silently lost after a vault remint, auto-range remint, or tagged direct remint. If an existing empty NFT is used as the target, stale checkpoint data can instead cause fees to be calculated using activity from an unrelated prior lifecycle.",
+      "exploit_steps": [
+        "Configure hook automation on a position and allow it to remain active until `lastCollect` and active-time accounting are nonzero; perform at least one fee collection so `PositionState.lastCollect` is set.",
+        "Use an authorized vault transform, AutoRange remint, or tagged V4Utils/automator remint to replace the old NFT with a new NFT in the same hook and currency pair.",
+        "During migration, observe that `_migratePositionState` or `_copyPositionConfig` copies configuration but does not copy `lastCollect`, `accumulatedActiveTime`, or `lastActivated`.",
+        "Accrue fees on the replacement and perform its first collection. HookFeeController.quoteProtocolFees() reads the replacement's zero `lastCollect`/fresh active checkpoint and charges no time-weighted fee for the preceding lifecycle interval."
+      ],
+      "lens": "lifecycle#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Partial AutoLend redemption strands residual shares on the old NFT",
+      "severity": "medium",
+      "location": "automators/AutoLend.sol:withdraw()",
+      "description": "When `maxRedeem(address(this))` is below the recorded balance, `withdraw()` redeems only `sharesToRedeem` and leaves the residual in `lendStates[params.tokenId]`. If re-entry requires a new NFT, the function copies the configuration to `newTokenId` and transfers that new NFT to `posOwner`, but leaves the old NFT and its residual lending state owned by the AutoLend contract. The only recovery path for residual shares is `forceExit()`, which requires `IERC721(positionManager).ownerOf(tokenId) == msg.sender`; after this flow, the position owner is not the owner of the old token and therefore cannot call forceExit or change the old configuration.",
+      "impact": "A user's remaining ERC4626 shares can become dependent on the configured operator continuing to execute withdrawals. If the redemption limit never reaches the full balance, the operator is removed, or the position never again satisfies the withdrawal zone, the residual shares are inaccessible to the position owner and can be permanently locked.",
+      "exploit_steps": [
+        "Configure AutoLend on a non-vault position and execute `deposit()`, creating a lending state with outstanding shares.",
+        "Configure or encounter an ERC4626 withdrawal limit such that `maxRedeem(address(this)) < lendStates[tokenId].shares`.",
+        "Have an operator call `withdraw()` while the withdrawal trigger is satisfied. The function redeems only the permitted shares, mints a replacement NFT, retains the residual state under the old token ID, and transfers only the replacement NFT to the user.",
+        "Call `forceExit(oldTokenId)` as the position owner. It reverts because `ownerOf(oldTokenId)` is the AutoLend contract, not the user.",
+        "Disable or lose the operator, or keep the position outside the withdrawal zone. The residual shares remain recorded and custodied but no user-authorized lifecycle path can redeem or transfer them."
+      ],
+      "lens": "lifecycle#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Permissionless PoolManager unlock can force immediate automation without a satisfied trigger",
+      "severity": "high",
+      "location": "hook/RevertHookExecution.sol:216-241; hook/RevertHookImmediate.sol:117-142",
+      "description": "RevertHook.unlockCallback authenticates only that msg.sender is the PoolManager. Because PoolManager.unlock is permissionless, this does not prove that the hook itself initiated the unlock or identify the original caller. An attacker can supply IMMEDIATE_ACTION data containing any tokenId, trigger direction, and tick. _executeImmediateActionUnlocked consumes the supplied trigger using list.remove() without checking that the supplied tick exists, equals a currently satisfied trigger, or matches the live pool tick, then dispatches the action. AUTO_RANGE and AUTO_LEND are dispatched without any additional eligibility check; AUTO_EXIT only checks that the attacker-supplied tick equals the configured exit tick, not that the live tick has reached it. The downstream sidecars explicitly treat PoolManager as authorized in RevertHookActionBase._requireAuthorization, so the forged PoolManager context passes authorization.",
+      "impact": "Any attacker can prematurely execute configured range changes, auto-lend actions, or exits for another user's position. In particular, an auto-exit configured to swap on the trigger can be forced at an arbitrary price, causing an unauthorized conversion and potentially material user loss; a range change can also consume the configured automation and remint the position before its intended trigger.",
+      "exploit_steps": [
+        "A victim configures a position in RevertHook with AUTO_RANGE, AUTO_LEND, or AUTO_EXIT enabled and leaves the corresponding automation active.",
+        "The attacker calls the Uniswap V4 PoolManager.unlock() directly with data encoded as (UnlockAction.IMMEDIATE_ACTION, victimTokenId, direction, arbitraryTick). For AUTO_RANGE or AUTO_LEND, no valid trigger tick is required. For AUTO_EXIT, use the configured exit tick as arbitraryTick even though the pool's live tick has not reached it.",
+        "The PoolManager calls RevertHook.unlockCallback(), which accepts the call solely because msg.sender is the PoolManager.",
+        "RevertHook calls _executeImmediateActionUnlocked(), ignores the return value of _consumeImmediateTrigger(), and dispatches the configured action.",
+        "The action sidecar observes msg.sender == poolManager and passes _requireAuthorization(), then removes liquidity, swaps, lends, or remints the victim's position according to the stored configuration."
+      ],
+      "lens": "access_control#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Flashloan callback bypasses the anti-self-liquidation check",
+      "severity": "medium",
+      "location": "vault/liquidation/FlashloanLiquidator.sol:96-117",
+      "description": "FlashloanLiquidator.liquidate() rejects callers whose address is the loan owner at lines 64-66, but uniswapV3FlashCallback() has no check that msg.sender is the flashLoanPool from an active liquidate() invocation and no callback nonce or stored caller context. An attacker can call a Uniswap V3 pool's flash() directly with this helper as recipient and attacker-controlled FlashCallbackData, or invoke the callback with pre-funded helper balances. During the callback, V4Vault sees the helper contract\u2014not the original borrower\u2014as msg.sender and sees the helper as the collateral recipient, so V4Vault's anti-self-liquidation checks at V4Vault.sol:922-925 are bypassed. The callback then pays leftover asset proceeds to data.liquidator, which the borrower controls.",
+      "impact": "A borrower can route its own unhealthy loan through the helper and be treated as an independent liquidator. This bypasses the protocol's explicit anti-self-liquidation invariant and allows the borrower to capture liquidation incentives and, where the reserve-backed liquidation branch applies, the reserve subsidy intended only for an independent liquidator.",
+      "exploit_steps": [
+        "The borrower waits until its vault loan is unhealthy and queries loanInfo() to obtain the current liquidation cost and liquidation value.",
+        "The borrower calls the selected Uniswap V3 pool's flash() directly, borrowing the vault asset for the liquidation cost and setting the callback data's liquidator field to the borrower.",
+        "The V3 pool invokes FlashloanLiquidator.uniswapV3FlashCallback(). The callback does not verify that it was initiated by FlashloanLiquidator.liquidate() or that the callback data matches a stored request.",
+        "The helper approves the vault and calls vault.liquidate(). The vault sees msg.sender == FlashloanLiquidator and recipient == FlashloanLiquidator, so neither anti-self-liquidation condition matches the borrower.",
+        "The vault transfers liquidation collateral to the helper; the helper swaps it, repays the flash pool, and transfers the remaining asset balance to data.liquidator, i.e. the borrower."
+      ],
+      "lens": "access_control#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Repayment rounds debt shares down while charging the full asset amount",
+      "severity": "medium",
+      "location": "vault/V4Vault.sol:1254-1260",
+      "description": "When repaying by asset amount, `_repay` computes `shares = _convertToShares(amount, newDebtExchangeRateX96, Math.Rounding.Floor)` but leaves `assets = amount`. The vault therefore transfers the full requested amount from the borrower while burning debt shares worth strictly less than that amount whenever the conversion is not exact. The excess is retained by the vault without reducing debt, contrary to the expected asset/share conversion for repayment.",
+      "impact": "Borrowers and transformer-driven debt repayments overpay by the conversion remainder on every non-exact repayment. Repeated partial repayments can accumulate material losses for borrowers and inflate vault assets relative to outstanding debt.",
+      "exploit_steps": [
+        "Allow the vault's debt exchange rate to increase above Q96 through interest accrual.",
+        "Borrower calls `repay(tokenId, amount, false)` with an amount that is not exactly representable as debt shares at the current exchange rate and is less than the outstanding debt.",
+        "The vault transfers the full `amount` from the borrower but burns only `floor(amount * Q96 / debtExchangeRate)` shares.",
+        "Repeat the repayment in multiple chunks to accumulate the conversion remainders retained by the vault."
+      ],
+      "lens": "math_precision#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Chainlink normalization divides away precision before decimal scaling",
+      "severity": "medium",
+      "location": "oracle/V4Oracle.sol:773-780",
+      "description": "For tokens with more decimals than the reference token, `_normalizeChainlinkPrice` computes `FullMath.mulDiv(chainlinkPriceX96, Q96, chainlinkReferencePriceX96)` and only afterwards divides by `10 ** (feedConfig.tokenDecimals - referenceTokenDecimals)`. The mathematically correct operation is to include the decimal scale in the denominator before the division. The intermediate division floors away up to one full Q96 unit before the decimal scaling. For sufficiently small raw-unit prices, the returned price becomes zero even though the true normalized price is nonzero; near the threshold, the price can be materially understated.",
+      "impact": "Oracle reads can revert later due to division by a zero quote price, blocking valuation, borrowing, withdrawals, and liquidation. When the affected token is used as the quote asset and the rounded-down price remains nonzero, collateral values denominated in that token are overstated, potentially allowing excess borrowing and bad debt.",
+      "exploit_steps": [
+        "Configure a token with more decimals than the reference token, such as an 18-decimal token against a 6-decimal reference token.",
+        "Use a valid Chainlink price ratio small enough that the unscaled Q96 ratio is close to or below the decimal scaling factor; for a 12-decimal difference, a dollar price ratio around 1e-17 or lower is sufficient to produce a zero or heavily truncated normalized price.",
+        "Call `getPoolSqrtPriceX96` or `getValue` for a pool containing the token.",
+        "Observe that the normalized price is zero or materially below the correct `chainlinkPriceX96 * Q96 / (chainlinkReferencePriceX96 * scale)` result, causing oracle denial of service or inflated quote-token collateral values."
+      ],
+      "lens": "math_precision#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Percentage fees are rounded down independently on every collection",
+      "severity": "medium",
+      "location": "hook/RevertHookAutoLendActions.sol:463-475; hook/HookFeeController.sol:76-80; hook/RevertHookAutoLendActions.sol:239-245; hook/RevertHookSwapActions.sol:218-246",
+      "description": "Fee calculations use integer floor division for each individual operation and carry no fractional remainder. Examples include `gain * autoLendFeeBps() / 10000`, `grossFees * active * _lpFeeBps / (10000 * elapsed)`, and `amount * feeBps / 10000`. A caller can split value across enough collections or small swaps so that every individual fee rounds to zero, while the fee calculated on the same aggregate amount in one operation would be nonzero.",
+      "impact": "The protocol can lose a material portion of hook LP-fee, auto-lend-yield, and hook swap-fee revenue through repeated small operations. The loss compounds for low-decimal assets and positions that collect fees frequently.",
+      "exploit_steps": [
+        "Configure a nonzero hook LP fee, for example 100 basis points, and activate a position.",
+        "Accrue small LP-fee amounts, such as 99 raw units per interval.",
+        "Before the fee balance accumulates to the next fee unit, repeatedly collect the fees through fee-only liquidity operations.",
+        "Each collection calculates `99 * 100 / 10000 == 0`, so no protocol fee is charged.",
+        "Compare this with allowing 9,900 raw units to accrue and collecting once, which would charge 99 raw units; repeat the split collection pattern to avoid the fee across many intervals."
+      ],
+      "lens": "math_precision#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "First LP-fee collection permanently skips the time-weighted protocol fee",
+      "severity": "medium",
+      "location": "hook/RevertHookAutoLendActions.sol:211-245; hook/HookFeeController.sol:64-80",
+      "description": "The first fee collection after activation sets `lastCollect` to the current timestamp but calculates no fee because `feeTime` is forced to zero when `lastCollect == 0`. In `_accrueProtocolFee`, lines 222-228 set `feeTime = 0` for the first collection and immediately return `(0, 0)`. The fee controller's view quote has the same condition at lines 71 and 76-80. Consequently, all LP fees collected during the position's initial active interval are exempt from the configured `lpFeeBps` charge.",
+      "impact": "A position owner can collect all fees accrued between activation and the first collection without paying the hook's configured protocol fee. This can be a substantial one-time protocol-revenue loss, especially when positions remain active for a long period before their first collection.",
+      "exploit_steps": [
+        "Configure and activate a position with a nonzero hook `lpFeeBps`.",
+        "Leave the position active while it accrues LP fees; `positionStates[tokenId].lastCollect` remains zero.",
+        "Trigger the first fee collection or liquidity operation that invokes `takeProtocolFees` with a positive `feeDelta`.",
+        "Observe that `feeTime == 0`, `_accrueProtocolFee` returns zero, and no protocol fee is taken from the accrued fees.",
+        "Subsequent collections are charged normally only after `lastCollect` has been initialized."
+      ],
+      "lens": "math_precision#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Per-second interest-rate truncation can make borrowing and lending interest permanently zero",
+      "severity": "medium",
+      "location": "vault/InterestRateModel.sol:56-84",
+      "description": "Annual rate parameters are truncated to per-second Q64 rates in `setValues` using integer division (`baseRatePerYearX64 / YEAR_SECS`, `multiplierPerYearX64 / YEAR_SECS`, and `jumpMultiplierPerYearX64 / YEAR_SECS`). The utilization slope is then multiplied by this already-truncated per-second rate and divided by Q64 again at lines 77-81. At sufficiently low utilization, `utilizationRateX64 * multiplierPerSecondX64 / Q64` floors to zero. `V4Vault` applies the returned per-second rate directly over elapsed time, so a zero result is not recovered by later accrual and the intended annual interest is permanently lost.",
+      "impact": "A low-utilization vault can charge zero borrow interest and distribute zero supply interest despite a nonzero configured annual multiplier. Borrowers receive an interest-free period while lenders permanently lose the corresponding interest; the loss can be material when the vault has very large cash relative to debt.",
+      "exploit_steps": [
+        "Configure the model with a zero base rate, a nonzero annual multiplier such as `Q64` (100%), and a kink above the observed utilization.",
+        "Fund the vault with cash `C` and create debt `D` such that `D / (C + D) < 1 / YEAR_SECS`; these values are representable with ordinary uint256 balances and configured vault limits.",
+        "Call `getRatesPerSecondX64(C, D)` and observe that `utilizationRateX64 * multiplierPerSecondX64 / Q64` rounds to zero, producing a zero borrow rate and zero supply rate.",
+        "Leave the debt outstanding for a year and trigger vault interest accrual; `_calculateGlobalInterest` multiplies the zero returned rate by elapsed time, so neither exchange rate increases.",
+        "Repay or withdraw after the accrual period; the borrower paid no intended slope interest and lenders received none."
+      ],
+      "lens": "math_precision#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Liquidity planner divides fixed-point price factors before multiplying by liquidity",
+      "severity": "medium",
+      "location": "shared/math/LiquidityCalculator.sol:1000-1015 and 1075-1099",
+      "description": "The quadratic liquidity-balancing solvers truncate a Q96 price factor before applying liquidity. In the token0-to-token1 solver, `(MAX_FEE_PIPS * state.sqrtLower) / FEE_DIFF` is evaluated before `FullMath.mulDiv(liquidity, ..., Q96)` at line 1005. The token1-to-token0 solver performs the same ordering with `(MAX_FEE_PIPS * sqrtPrice) / FEE_DIFF` at line 1076. The mathematically correct operation must retain the fractional fixed-point factor until after multiplication by liquidity. The intermediate floor loses up to one sqrt-price unit, which is then amplified by `liquidity / Q96`; narrow ranges and large liquidity can turn that into a material token amount.",
+      "impact": "Hook-managed auto-range, auto-collect, and auto-leverage operations can execute a materially mis-sized balancing swap. The resulting position is minted with an incorrect token ratio, causing unnecessary swap fees, reduced liquidity, or residual imbalance. RevertHook same-pool actions do not impose an independent output floor that would recover this planner error.",
+      "exploit_steps": [
+        "Create a V4 pool with a nonzero fee and an in-range, narrow-tick-spacing position with sufficiently large liquidity.",
+        "Choose balances that select either the token1-to-token0 or token0-to-token1 quadratic branch and use a fee for which `MAX_FEE_PIPS * sqrtLower` or `MAX_FEE_PIPS * sqrtPrice` is not divisible by `FEE_DIFF`.",
+        "Invoke a RevertHook action that calls `calculateSamePool`, such as auto-range or auto-collect compounding.",
+        "The solver floors the fixed-point factor before multiplying by liquidity, producing a root based on a lower-precision coefficient.",
+        "The action executes the returned swap amount; compare it with a full-precision calculation and observe the resulting excess swap or residual imbalance, with the user bearing the additional swap cost or reduced liquidity."
+      ],
+      "lens": "math_precision#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Vault assumes fee-on-transfer assets transfer the requested amount",
+      "severity": "high",
+      "location": "vault/V4Vault.sol:1166-1203, 1247-1289, 908-968",
+      "description": "The vault updates accounting using the requested asset amount without measuring the amount actually received. `_deposit` mints shares for `assets` after `safeTransferFrom` without checking the vault balance increase. `_repay` decreases debt shares based on `assets` even though the transfer can deliver less. `liquidate` similarly removes the full loan debt after transferring `liquidatorCost` from the liquidator without verifying the received amount. SafeERC20 only validates call success; it does not protect against fee-on-transfer tokens.",
+      "impact": "With a fee-on-transfer lending asset, deposits over-mint lender shares and dilute existing lenders. Borrowers can repay a nominal amount while the vault receives less, permanently forgiving more debt than was paid. Liquidations can likewise remove the full debt while the vault receives less liquidation payment, creating protocol bad debt. A token whose transfer fee is routed to the attacker can turn the repayment mismatch into direct borrower profit.",
+      "exploit_steps": [
+        "Deploy or configure a vault whose lending asset charges a transfer fee, or use an existing deployment with such an asset.",
+        "For the lender-loss path, deposit 100 asset units. The vault receives less than 100 but `_deposit` mints shares as if 100 were received.",
+        "For the debt-forgiveness path, create a collateralized loan and borrow 100 asset units.",
+        "Approve the vault for 100 and call `repay(tokenId, 100, false)`. The asset transfer charges its fee, but `_repay` burns debt shares corresponding to the full 100.",
+        "Alternatively, liquidate an unhealthy loan. `liquidate` transfers the nominal liquidation cost, receives less, and still cleans up the full debt record."
+      ],
+      "lens": "external_calls#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Vault has no protection against rebasing lending assets",
+      "severity": "medium",
+      "location": "vault/V4Vault.sol:1319-1328, 400-430, 1213-1244",
+      "description": "The vault records lender liabilities through share balances and exchange rates, but obtains available assets from the raw `asset.balanceOf(address(this))`. There is no non-rebasing-token restriction or adjustment when the asset balance changes independently of vault transfers. A negative rebase therefore reduces the vault's cash while lender share liabilities and outstanding debt remain unchanged.",
+      "impact": "A negative rebase can make lender claims and debt obligations exceed the vault's actual asset balance. Withdrawals and redemptions become partially unavailable or revert, and the loss is socialized across lenders. A positive or negative rebasing asset can also distort reserve and interest calculations because the balance change is treated as ordinary vault cash rather than an asset-supply event.",
+      "exploit_steps": [
+        "Configure the vault with an ERC20 whose balance rebases, and have lenders deposit assets and borrowers draw against collateral.",
+        "Trigger a negative rebase while the vault has outstanding lender shares or debt.",
+        "Call `maxWithdraw`, `maxRedeem`, or `withdraw` for a lender. The raw balance-based liquidity calculation is now lower than the share liability, so the lender cannot withdraw the amount represented by its shares.",
+        "The remaining lenders and the protocol absorb the balance shortfall; no vault accounting state records or compensates for the rebase."
+      ],
+      "lens": "external_calls#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Hook auto-lend custody accounting is incompatible with rebasing ERC4626 share tokens",
+      "severity": "medium",
+      "location": "hook/RevertHookActionBase.sol:452-462 and hook/RevertHookAutoLendActions.sol:327-355, 501-512",
+      "description": "The hook reserves a nominal number of ERC4626 shares in `_custodiedShares`, while `_sweepableBalance` uses the live share-token balance minus that fixed reservation. If the ERC4626 share token rebases, the live balance can diverge from the recorded share count. Any positive rebase becomes an apparent unreserved balance and is swept to the beneficiary of whichever hook action next handles that pool currency; a negative rebase leaves the hook unable to redeem the recorded share amount.",
+      "impact": "A rebasing share-token gain belonging to existing auto-lend positions can be transferred to an unrelated position owner who triggers a hook action, while the original position retains only its nominal recorded shares. A negative rebase can make `redeem(state.autoLendShares, ...)` revert or return less than the recorded entitlement, locking or reducing users' auto-lend proceeds.",
+      "exploit_steps": [
+        "Configure an ERC4626 auto-lend vault whose share token has rebasing balances, and configure a hook position whose pool uses that share token as a currency.",
+        "Trigger auto-lend deposit so the hook records the returned shares in `autoLendShares` and increments `_custodiedShares[vault]` by that nominal amount.",
+        "Cause the share token to positively rebase, increasing the hook's live share balance without changing `_custodiedShares`.",
+        "Execute another hook action involving that currency, such as an auto-range or collection flow. `_sweepableBalance` treats the rebasing surplus as unreserved and sends it to that action's beneficiary.",
+        "The original auto-lend position later redeems only its recorded share amount and does not receive the surplus that was swept by the unrelated action."
+      ],
+      "lens": "external_calls#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Unrestricted flash-loan callback allows arbitrary callers to sweep helper balances",
+      "severity": "medium",
+      "location": "vault/liquidation/FlashloanLiquidator.sol:96-149, uniswapV3FlashCallback",
+      "description": "The callback does not verify that msg.sender is the flash-loan pool, that a flash loan is currently active, or that callbackData matches a locally initiated liquidation. It accepts attacker-controlled vault, asset, liquidationCost, liquidator, swap parameters, and fee values, then calls the supplied vault and transfers all remaining asset and swap-input balances to the attacker-controlled liquidator. The supplied vault can be a trivial attacker contract whose liquidate function simply returns successfully.",
+      "impact": "Any ERC20 balance accidentally or persistently held by FlashloanLiquidator can be stolen by an arbitrary caller without a flash loan. Other residual token balances can also be swept through swap0.tokenIn or swap1.tokenIn.",
+      "exploit_steps": [
+        "Ensure FlashloanLiquidator holds an ERC20 balance, for example from an interrupted operation or an unsolicited token transfer.",
+        "Deploy a malicious contract implementing the required vault call surface whose liquidate function accepts any call and returns successfully.",
+        "Call uniswapV3FlashCallback directly with callbackData setting liquidationCost to zero, asset to the token held by FlashloanLiquidator, liquidator to the attacker, and both swap amountIn values to zero.",
+        "The callback approves the malicious vault, calls its no-op liquidation, and then transfers the helper's entire remaining asset balance to data.liquidator at lines 142-148.",
+        "Repeat with another token as swap0.tokenIn or swap1.tokenIn to drain other residual balances."
+      ],
+      "lens": "external_calls#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Fee-on-transfer lending assets corrupt vault share and debt accounting",
+      "severity": "medium",
+      "location": "vault/V4Vault.sol:1166-1203, _deposit; vault/V4Vault.sol:1247-1294, _repay; vault/V4Vault.sol:756-820, borrow",
+      "description": "The vault calculates shares and debt-share changes from the requested asset amount but never measures the actual balance change caused by ERC20 transfers. _deposit mints shares for the full requested assets before safeTransferFrom, _repay burns debt shares for the full requested repayment before safeTransferFrom, and borrow increases debt for the requested amount while safeTransfer may debit the vault by a different amount. A fee-on-transfer or otherwise non-standard asset therefore makes the accounting differ from the vault's actual balance.",
+      "impact": "A configured transfer-tax or rebasing asset can make the vault mint claims against assets it never received, erase more debt than the assets delivered, or lose additional assets when borrowing. This creates lender losses and can leave the vault insolvent or unable to honor redemptions.",
+      "exploit_steps": [
+        "Configure a V4Vault with an ERC20 whose transferFrom or transfer applies a fee while returning success.",
+        "Deposit or borrow using the taxed asset; the vault records the requested amount rather than the net amount actually received or debited.",
+        "For the repayment path, approve a nominal repayment amount and call repay; _repay reduces loans[tokenId].debtShares and debtSharesTotal using the gross amount even though the vault receives less.",
+        "For the deposit path, call deposit; the vault mints shares from the gross amount even though the vault balance increases by less.",
+        "Lenders or later borrowers absorb the resulting accounting shortfall through reduced liquidity, impaired redemptions, or bad debt."
+      ],
+      "lens": "external_calls#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Hook auto-lend force exit can permanently lock ERC4626 shares behind redemption limits",
+      "severity": "medium",
+      "location": "hook/RevertHookAutoLendActions.sol:269-298, autoLendForceExit",
+      "description": "autoLendForceExit calls IERC4626(state.autoLendVault).redeem(shares, address(this), address(this)) for the entire recorded share balance without checking maxRedeem or handling a partial redemption. If the external ERC4626 vault imposes a cooldown, withdrawal cap, or otherwise reverts when redeeming more than currently available, the force-exit transaction reverts before the hook clears the lending state. The trigger withdrawal path catches the same redemption failure and leaves the shares recorded, so it does not provide an escape path.",
+      "impact": "A lending-vault withdrawal restriction can make the owner's force-exit path unavailable and strand the hook-custodied shares until the external vault permits a full redemption. If redemption remains disabled, the position's assets are permanently locked in the hook.",
+      "exploit_steps": [
+        "Configure an auto-lend vault whose maxRedeem(address(hook)) is below the recorded share balance, or which reverts on redeeming the full balance during a cooldown.",
+        "Allow a position to trigger auto-lend deposit so the hook records the shares in _positionStates[tokenId].autoLendShares.",
+        "Disable or bypass the normal withdrawal trigger and have the position owner call RevertHook.autoLendForceExit(tokenId).",
+        "The hook requests redemption of the full recorded balance, exceeding the external vault's permitted redemption amount, so redeem reverts.",
+        "Because the revert occurs before _resetAutoLendState and before any transfer, the shares and custody accounting remain locked and repeated force-exit calls continue to fail until the external restriction is removed."
+      ],
+      "lens": "external_calls#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Fee-on-transfer liquidation surplus is over-credited in LiquidationEscrow",
+      "severity": "medium",
+      "location": "vault/V4Vault.sol:1377-1399, _payLiquidationProceeds; vault/LiquidationEscrow.sol:16-20, credit",
+      "description": "When an owner remainder cannot be sent directly, V4Vault transfers the nominal remainder to LiquidationEscrow and then credits the beneficiary with that same nominal amount. Neither path measures the escrow's actual balance increase. A fee-on-transfer collateral token can cause the escrow to receive less than the credited amount, while claim later attempts to transfer the full nominal amount.",
+      "impact": "Liquidation surplus claims can become unclaimable or can consume balances belonging to other beneficiaries. The beneficiary's surplus accounting no longer matches tokens actually held by the escrow.",
+      "exploit_steps": [
+        "Use a vault collateral token that charges a transfer fee when sent from V4Vault to LiquidationEscrow but returns success.",
+        "Liquidate a position whose owner remainder is routed to the escrow because direct delivery fails or is rejected.",
+        "V4Vault transfers the nominal remainder, receives less in the escrow due to the token fee, and credits the beneficiary with the full nominal remainder.",
+        "The beneficiary calls LiquidationEscrow.claim; SafeERC20.safeTransfer attempts to pay more than the escrow holds and reverts, locking the surplus, or drains other claimants' backing if enough pooled balance exists."
+      ],
+      "lens": "external_calls#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "LP fee-rate changes are applied retroactively to live positions",
+      "severity": "medium",
+      "location": "hook/HookFeeController.sol:111-115, quoteProtocolFees()",
+      "description": "quoteProtocolFees() calculates the fee for the entire interval since lastCollect using the current _lpFeeBps. setLpFeeBps() can change this rate without settling existing positions first, so the new rate is applied to fees accrued before the change.",
+      "impact": "A governance increase can confiscate more of a position's previously accrued LP fees than the rate that was active when those fees were earned. A decrease correspondingly undercharges protocol fees.",
+      "exploit_steps": [
+        "Activate a position and perform a fee collection so positionStates[tokenId].lastCollect is initialized.",
+        "Allow LP fees to accrue for some time.",
+        "Have the hook owner call setLpFeeBps() with a higher rate before the next collection.",
+        "Collect the position's fees; quoteProtocolFees() applies the new rate to the entire interval, including the period before the setter call."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Interest-rate updates are retroactively applied to all unaccrued vault time",
+      "severity": "medium",
+      "location": "vault/InterestRateModel.sol:97-115 and vault/V4Vault.sol:_calculateGlobalInterest()",
+      "description": "InterestRateModel.setValues() changes the model immediately, while V4Vault._calculateGlobalInterest() queries the current model for the entire elapsed period since lastExchangeRateUpdate. setValues() does not accrue or checkpoint any vault before changing the parameters.",
+      "impact": "A rate increase charges borrowers the new rate for time during which the old rate was active; a rate decrease underpays lenders. The effect applies across every vault sharing the model and can materially change live debt and lender claims.",
+      "exploit_steps": [
+        "Create a vault using the interest-rate model and allow debt to remain outstanding after its last exchange-rate update.",
+        "Wait for a nonzero unaccrued interval.",
+        "Have the model owner call setValues() with materially different rates.",
+        "Trigger any state-changing vault operation that calls _updateGlobalInterest(); the new model rates are applied to the entire interval since the previous update."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Oracle zero tolerances can freeze valuation, repayment, and liquidation",
+      "severity": "medium",
+      "location": "oracle/V4Oracle.sol:setMaxPoolPriceDifference() and setTokenConfig()",
+      "description": "setMaxPoolPriceDifference() accepts zero without validation. _loadPositionState() passes this value to _requireMaxDifference(), where any nonzero spot/oracle deviation causes a revert. setTokenConfig() likewise accepts maxFeedAge == 0, requiring a feed update in the current block for future reads.",
+      "impact": "A live pool with ordinary nonzero spot deviation becomes unvaluatable. V4Vault loanInfo(), health checks, repayment, borrowing, and liquidation can all revert until governance restores the parameter; a zero feed age can produce the same liveness failure on the next block.",
+      "exploit_steps": [
+        "Ensure a live collateral position's V4 spot price differs from its oracle-derived price by any positive amount.",
+        "Have the oracle owner call setMaxPoolPriceDifference(0).",
+        "Call V4Oracle.getValue(), V4Vault.loanInfo(), or a vault repay/liquidate operation for the position.",
+        "The oracle's deviation check reverts because the allowed difference is zero."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Hook fee quoters can be removed even though nonzero hooks require one",
+      "severity": "medium",
+      "location": "oracle/V4Oracle.sol:setHookFeeQuoter() and _feeObligation()",
+      "description": "setHookFeeQuoter() explicitly accepts address(0), but _feeObligation() reverts whenever a position has a nonzero hook and hookFeeQuoters[hook] is zero. The only intended no-fee sentinel is address(this), not address(0).",
+      "impact": "Clearing the quoter for a hook makes all positions using that hook fail oracle valuation. Vault health checks, loanInfo(), repayment, borrowing, liquidation, and liquidity sizing can be frozen until the exact quoter is restored.",
+      "exploit_steps": [
+        "Allow a hooked position to be deposited into a vault and configure a valid fee quoter for its hook.",
+        "Have the oracle owner call setHookFeeQuoter(hook, address(0)).",
+        "Call getValue() or loanInfo() for the live position.",
+        "_feeObligation() sees a nonzero hook with no quoter and reverts with HookFeeQuoterNotConfigured."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Removing a hook from the vault allowlist can orphan live hook state on remint",
+      "severity": "medium",
+      "location": "vault/V4Vault.sol:setHookAllowList() and _migrateHookState()",
+      "description": "_migrateHookState() returns immediately when the old hook is no longer allowlisted. There is no requirement that a hook have no live vault positions before it is removed from the allowlist. A subsequent transform that remints into another hook or an unhooked pool therefore skips the hook's migration/retirement callback.",
+      "impact": "The replacement NFT receives no automation configuration, while the old token's trigger nodes, configuration, and carried protocol-fee state remain keyed to the retired token. This can disable automation and leave hook state or fee obligations orphaned; remints into the same hook instead fail during the new-token allowlist check.",
+      "exploit_steps": [
+        "Allow hook H in the vault and deposit a position using H with active hook automation.",
+        "Have the vault owner call setHookAllowList(H, false) while the loan remains live.",
+        "Use an approved transformer to change the position into an unhooked pool or a pool using another hook.",
+        "During transform, _migrateHookState() returns because H is no longer allowlisted, so H is not told to retire or migrate its token-ID state."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Admin executor denial revokes paid auction or lease rights without compensation",
+      "severity": "medium",
+      "location": "hook/HookAuctionController.sol:setExecutorDenied() and HookLeaseController.sol:setExecutorDenied()",
+      "description": "The denylist is checked on every beforeSwap, but denying an active executor does not refund its auction bid or lease rent. For a lease, rent accounting continues even though the denied executor receives no discount.",
+      "impact": "A winning auction executor can lose the remainder of a paid-for epoch without compensation. An active lessee can continue paying rent and lose its discount until exit, while its price deposit and accrued rent remain locked in the lease.",
+      "exploit_steps": [
+        "Admit an executor and let it win an auction epoch or start a solvent lease.",
+        "Have the controller owner call setExecutorDenied(executor, true) while the epoch or lease is still active.",
+        "Have the executor call PoolManager.swap through the configured pool; beforeSwap no longer returns the discounted fee.",
+        "For a lease, continue until exitLease(); rent is accrued normally and no refund is made for the period during which the discount was denied."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Fee recipients can be configured to contracts with no recovery path",
+      "severity": "medium",
+      "location": "hook/HookFeeController.sol:setProtocolFeeRecipient(), HookAuctionController.sol:configurePool(), and HookLeaseController.sol:configurePool()",
+      "description": "Recipient validation rejects zero and several system addresses but does not require a recoverable recipient or provide a sweep/migration path. HookFeeController sends fees directly, while the auction and lease controllers credit protocolFeesAccrued under the configured recipient address and only that address can claim.",
+      "impact": "If governance configures a contract that cannot withdraw ERC20 tokens or call claimProtocolFees(), all future direct-send fees or pull-based protocol fees assigned to that address are permanently stranded. Changing the recipient only redirects future fees and does not recover the old balance.",
+      "exploit_steps": [
+        "Deploy or select a contract recipient that has no token withdrawal function and cannot call the controller's claim function.",
+        "Configure that address using setProtocolFeeRecipient() or as protocolFeeRecipient in an auction/lease pool configuration.",
+        "Generate hook swap, auto-lend, auction, or lease protocol fees.",
+        "Observe that direct fees are held by the recipient contract or pull fees are keyed to its address, with no controller recovery function available."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Vault registries are append-only and accept arbitrary non-vault addresses",
+      "severity": "medium",
+      "location": "hook/RevertHookBase.sol:setVault() and vault/transformers/Transformer.sol:setVault()",
+      "description": "Both setters only set vaults[address] = true; neither validates that the address is an actual vault nor provides a removal path. Later owner-resolution and caller-validation code treats any registered address as an IVault and calls ownerOf(), transformedTokenId(), or transform() on it.",
+      "impact": "A mistaken registration of an EOA or unrelated contract permanently classifies positions held by that address as vault-owned. Hook configuration, auto-collection, position-owner resolution, and transformer execution can then revert, and the admin cannot repair the registry entry. The affected owner must move NFTs to another address as a workaround.",
+      "exploit_steps": [
+        "Have the hook or transformer owner call setVault(unrelatedAddress), where unrelatedAddress is an EOA or contract that does not implement the vault interface.",
+        "Hold a live position NFT at that address.",
+        "Call a path that resolves the position owner, such as RevertHook.setPositionConfig(), AutoCollect.autoCollect(), or an automator configuration path.",
+        "The code sees the address as a registered vault and performs an IVault call that reverts; because there is no unsetVault function, the classification cannot be removed."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Interest-rate changes are applied retroactively to all unaccrued loans",
+      "severity": "medium",
+      "location": "vault/InterestRateModel.sol:setValues; vault/V4Vault.sol:_calculateGlobalInterest",
+      "description": "setValues updates the shared rate model without accruing each connected vault first. V4Vault._calculateGlobalInterest later computes interest for the entire interval since lastExchangeRateUpdate using the model's current rates, as documented by the code at InterestRateModel.sol:87-92. Therefore a rate change is applied to time that elapsed before the configuration change.",
+      "impact": "Governance can unintentionally overcharge or undercharge all live borrowers and lenders for the entire unaccrued interval. A rate increase can impose retroactive debt on borrowers, while a rate decrease can permanently underpay lenders.",
+      "exploit_steps": [
+        "Create a live loan and ensure the vault's last exchange-rate update is before the planned rate change.",
+        "Wait while the loan accrues interest without any state-changing vault interaction.",
+        "Call InterestRateModel.setValues with a materially higher or lower rate.",
+        "Trigger any vault interaction that calls _updateGlobalInterest.",
+        "Observe that interest for the whole elapsed interval is calculated with the new rates rather than the rates that were active during that interval."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Hook fee policy changes retroactively reprice already-accrued yield",
+      "severity": "medium",
+      "location": "hook/HookFeeController.sol:setLpFeeBps, setAutoLendFeeBps, quoteProtocolFees; hook/RevertHookAutoLendActions.sol:_processLendingGain",
+      "description": "quoteProtocolFees computes the time-weighted LP fee using the current _lpFeeBps for all gross fees collected since lastCollect, and _processLendingGain computes the yield fee using the current autoLendFeeBps for the entire recorded lending gain. Neither setter settles or checkpoints existing positions before changing the rate.",
+      "impact": "A fee increase can confiscate a larger share of LP fees or ERC4626 yield that accrued before the change; a fee decrease causes protocol under-collection. Live positions do not retain the fee terms that applied when their yield was generated.",
+      "exploit_steps": [
+        "Configure an active hook position and perform an initial collection so lastCollect is populated.",
+        "Allow additional LP fees to accrue, or deposit funds into a hook auto-lend vault and allow yield to accrue.",
+        "Before collection or redemption, call setLpFeeBps or setAutoLendFeeBps with a materially different rate.",
+        "Collect the LP fees or redeem the auto-lend shares.",
+        "Observe that the new rate is applied to the whole uncollected interval or the whole recorded lending gain, including value generated before the setter call."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Zero pool-price tolerance can brick all oracle-dependent vault operations",
+      "severity": "medium",
+      "location": "oracle/V4Oracle.sol:setMaxPoolPriceDifference",
+      "description": "setMaxPoolPriceDifference accepts zero without validation. V4Oracle._loadPositionState calls _requireMaxDifference(priceX96, derivedPoolPriceX96, maxPoolPriceDifference); with a zero threshold, any nonzero difference between the live V4 spot price and oracle-derived price reverts.",
+      "impact": "After setting the value to zero, normal pool movement or rounding differences make position valuation revert. Vault loanInfo, health checks, borrowing, transformations, and liquidations for affected positions can become unavailable until governance restores a nonzero tolerance.",
+      "exploit_steps": [
+        "Have at least one live vault position in an initialized V4 pool whose spot price is not exactly equal to the oracle-derived price.",
+        "The owner calls setMaxPoolPriceDifference(0).",
+        "Call V4Oracle.getValue or V4Vault.loanInfo for the position.",
+        "The oracle reverts on the price-difference check, and downstream health, borrow, and liquidation paths that depend on the oracle also revert."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Oracle source setters can activate an unconfigured source or zero-age feed",
+      "severity": "medium",
+      "location": "oracle/V4Oracle.sol:setTokenConfig and setOracleMode",
+      "description": "setTokenConfig permits maxFeedAge == 0, which makes Chainlink data stale as soon as updatedAt is older than the current block timestamp. Separately, setOracleMode changes a token to any valid mode without validating that the corresponding source is configured; for example, a token configured only for Chainlink can be switched to TWAP even when twapPool is zero.",
+      "impact": "A live token can be made unpriceable, causing all positions containing it to fail valuation and blocking vault health checks, borrowing, withdrawals requiring oracle validation, and liquidation.",
+      "exploit_steps": [
+        "Configure a token used by live positions with a Chainlink feed and a normal positive maxFeedAge, but no TWAP pool.",
+        "Either call setTokenConfig for that token with maxFeedAge set to zero, or call setOracleMode(token, Mode.TWAP).",
+        "Wait until the next block or invoke an oracle read after the source switch.",
+        "The Chainlink read fails the zero-age check or the TWAP read fails because twapPool is unset, causing getValue and dependent vault operations to revert."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "An unbounded recovery period can disable borrowing for years",
+      "severity": "medium",
+      "location": "oracle/V4Oracle.sol:setRecoveryPeriod",
+      "description": "setRecoveryPeriod accepts any uint32 value without an upper bound. After an L2 sequencer restart, validateBorrow requires elapsed time to be at least recoveryPeriods[token] in _requireRecoveredToken.",
+      "impact": "Setting a large recovery period can prevent new borrowing and risk-increasing transformations for the affected token for up to approximately 136 years. This is a recoverable but protocol-wide denial of service for the token's collateral markets.",
+      "exploit_steps": [
+        "Have live positions or markets that use a token with an uptime-feed sequencer restart check.",
+        "The owner calls setRecoveryPeriod(token, type(uint32).max).",
+        "After a sequencer restart, attempt borrow or any operation that calls validateBorrow.",
+        "The oracle reverts with SourceNotRecovered until the configured period expires or governance changes the setting."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Removing a live hook fee quoter bricks valuation of all positions using that hook",
+      "severity": "medium",
+      "location": "oracle/V4Oracle.sol:setHookFeeQuoter and _feeObligation",
+      "description": "setHookFeeQuoter allows a nonzero hook's quoter to be set to address(0). For every hooked position, _feeObligation then reverts with HookFeeQuoterNotConfigured whenever the position is valued.",
+      "impact": "All live positions using the affected hook become unpriceable. Debt-bearing positions cannot be reliably checked or liquidated, and oracle-dependent vault operations fail, until the quoter is restored.",
+      "exploit_steps": [
+        "Deposit a position using a nonzero hook into V4Vault and configure its hook fee quoter.",
+        "The owner calls setHookFeeQuoter(theHook, address(0)) while the position remains live.",
+        "Call V4Oracle.getValue or V4Vault.loanInfo for the position.",
+        "The oracle reaches _feeObligation and reverts because the hook has no configured quoter."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Collateral-factor reductions apply retroactively and can force-liquidate existing loans",
+      "severity": "medium",
+      "location": "vault/V4Vault.sol:setTokenConfig and _checkLoanIsHealthy",
+      "description": "setTokenConfig overwrites collateralFactorX32 for a token without grandfathering existing loans or applying a transition period. _checkLoanIsHealthy calculates every live loan's collateral value using the current minimum factor of its two tokens.",
+      "impact": "Lowering a factor, including setting it to zero, can immediately make previously healthy loans unhealthy and expose them to permissionless liquidation. Borrowers can lose collateral solely because a governance configuration change was applied retroactively.",
+      "exploit_steps": [
+        "Create a healthy loan whose collateral contains token X.",
+        "The owner calls setTokenConfig(X, 0, ...) or lowers X's collateral factor substantially.",
+        "Call loanInfo for the existing loan; its collateralValue is recalculated using the new factor and may fall below debt.",
+        "A third-party liquidator calls liquidate and receives the configured liquidation share of the now-underwater position."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Removing a hook from the vault allowlist can orphan its automation during remint",
+      "severity": "medium",
+      "location": "vault/V4Vault.sol:setHookAllowList and _migrateHookState",
+      "description": "_migrateHookState returns immediately when hookAllowList[oldHook] is false. The allowlist setter can disable an old hook while positions using it are still live. If such a position is later transformed into a replacement using another allowlisted hook, the vault moves the loan but skips the old hook's migration callback.",
+      "impact": "The replacement NFT receives no migrated configuration, swap protection, carried protocol-fee state, or triggers. The old token's state is left behind while the live loan is attached to the new token, so the replacement can lose its configured automation and protection.",
+      "exploit_steps": [
+        "Deposit a position using oldHook into the vault and configure active automation on oldHook.",
+        "The vault owner calls setHookAllowList(oldHook, false), while another replacement hook remains allowlisted.",
+        "Use an approved transformer to remint the position into a pool using the other hook.",
+        "During transform, _migrateHookState sees oldHook is no longer allowlisted and returns without calling oldHook.migrateVaultPosition.",
+        "The vault records the loan under the replacement token, but the replacement has no oldHook automation state or triggers."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Auction and lease protocol fees can be permanently assigned to an unclaimable contract",
+      "severity": "medium",
+      "location": "hook/HookAuctionController.sol:configurePool; hook/HookLeaseController.sol:configurePool; claimProtocolFees",
+      "description": "Both configurePool functions reject zero and several system addresses but do not require protocolFeeRecipient to be an EOA or a contract capable of calling claimProtocolFees. Accrued fees are keyed by the recipient address, and claimProtocolFees only allows msg.sender to claim its own entry. There is no owner recovery or recipient migration for an already accrued entry.",
+      "impact": "If the recipient is a contract with no callable forwarding or claim function, every future protocol fee credited to that address is permanently locked in the controller.",
+      "exploit_steps": [
+        "Deploy or select a contract recipient that has no function capable of calling the controller's claimProtocolFees.",
+        "Configure an auction or lease pool with that contract as protocolFeeRecipient and a nonzero protocol fee.",
+        "Generate auction protocol fees or accrue lease rent until protocolFeesAccrued[currency][recipient] is nonzero.",
+        "Attempt to claim the fees: an EOA cannot claim another address's entry, and the recipient contract cannot invoke claimProtocolFees.",
+        "The accounting remains permanently stranded because changing the pool configuration does not migrate the old recipient's accrued balance."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Fee recipient setters accept non-payable contracts and can halt native-asset automation",
+      "severity": "medium",
+      "location": "hook/HookFeeController.sol:setProtocolFeeRecipient; automators/Automator.sol:setProtocolFeeRecipient",
+      "description": "The setters reject address(0) and selected system addresses but do not verify that a contract recipient can receive native ETH. Hook protocol fees are sent through PoolManager.take or Currency.transfer, and standalone automator fees use _transferToken, which performs a native ETH call and reverts when the recipient rejects it.",
+      "impact": "Setting a non-payable contract as the recipient causes hook liquidity operations or standalone automation executions involving native ETH fees to revert. Existing positions cannot complete fee settlement or automation until governance changes the recipient.",
+      "exploit_steps": [
+        "Deploy a contract with no receive or fallback function.",
+        "The owner sets that contract as the HookFeeController or Automator protocol fee recipient.",
+        "Use a native-ETH/WETH position that accrues a nonzero protocol fee and trigger fee collection, auto-lend withdrawal, or another fee-settling operation.",
+        "The native transfer to the configured recipient reverts, causing the whole operation to revert and denying the position's intended action.",
+        "The same failure repeats for every affected position until a valid payable recipient is configured."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Borrowers can self-liquidate through a controlled second account and claim the reserve subsidy",
+      "severity": "high",
+      "location": "vault/V4Vault.sol:922-924 and vault/V4Vault.sol:1474-1490",
+      "description": "The liquidation guard only rejects the direct loan owner as caller or recipient. It does not prevent the owner from transferring the loan to a controlled sybil address and liquidating it from the original account. In the underwater-but-liquidatable branch, `_calculateLiquidation` reduces `liquidatorCost` below the debt and charges `reserveCost = debt - liquidatorCost` to protocol reserves or lenders, while the liquidator receives the collateral.",
+      "impact": "A borrower can intentionally let a loan become unhealthy, transfer it to a controlled second account, and liquidate it using the first account. The borrower-controlled accounts receive the collateral while paying less than the outstanding debt; the difference is socialized to protocol reserves and, after reserves are depleted, to lenders.",
+      "exploit_steps": [
+        "Create a vault loan and borrow against a Uniswap V4 position.",
+        "Transfer the loan to a second account controlled by the same attacker using `transferLoan`.",
+        "Cause the position to become unhealthy, for example by borrowing near the collateral limit and waiting for the collateral price to fall.",
+        "From the original account, call `liquidate` with `recipient` set to the original account. The vault sees that both `msg.sender` and `recipient` differ from the current loan owner (the sybil account), so the guard at lines 922-924 passes.",
+        "When `fullValue < debt * (1 + MAX_LIQUIDATION_PENALTY)` but `fullValue > 10% of debt`, `_calculateLiquidation` charges only `fullValue - 10% of debt`; reserves cover the remainder.",
+        "Receive the liquidation collateral and retain the reserve-funded difference as the attacker's economic gain."
+      ],
+      "lens": "adversarial#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Removing one partially popped trigger deletes other positions' triggers",
+      "severity": "medium",
+      "location": "hook/lib/TickLinkedList.sol:278-293",
+      "description": "`_removeFromTickMapping` determines whether a tick is empty using `length - 1 == startIndex` after swapping the last array element into the removed slot. If the active region has at least two entries and the first active entry is removed, the new array length minus one equals `startIndex`, so the function incorrectly returns `empty = true` even though the swapped entry remains active. `remove` then deletes the entire token array and unlinks the tick at lines 173-177, silently discarding the other positions registered at that tick.",
+      "impact": "An attacker can cause another position's automation trigger to be permanently removed from the linked list. The affected position remains configured but its auto-exit, auto-range, auto-lend, or auto-leverage trigger will not execute until the owner manually reconfigures it. This can leave a position unmanaged while the market is beyond its intended trigger.",
+      "exploit_steps": [
+        "Create at least 34 positions whose configurations register the same trigger tick, placing the attacker's positions before the victim's position in the tick array.",
+        "Move the pool across that tick. The hook's `_MAX_EXECUTIONS_PER_SWAP` limit pops only 32 entries, leaving at least two active entries with `tokenIdStart` greater than zero.",
+        "Ensure the first remaining active entry is an attacker-controlled position and the next entry is the victim's position.",
+        "From the owner of the first remaining attacker position, disable or reconfigure its automation. `_removePositionTriggersWithConfig` calls `TickLinkedList.remove` for the shared tick.",
+        "`_removeFromTickMapping` swaps the victim ID into the removed slot but incorrectly reports the tick as empty. `remove` deletes the entire array and unlinks the tick.",
+        "The victim's trigger is now absent from the trigger list and will not be dispatched by future swaps."
+      ],
+      "lens": "adversarial#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Unlimited attacker trigger entries can starve other positions behind the per-swap execution cap",
+      "severity": "medium",
+      "location": "hook/RevertHookCallbacks.sol:125-164 and hook/lib/TickLinkedList.sol:212-246",
+      "description": "Trigger traversal processes at most `_MAX_EXECUTIONS_PER_SWAP` entries per external swap. `popTokenIds` removes only that many IDs from a tick and leaves the remaining IDs queued. There is no per-position, per-owner, or per-tick admission limit, so an attacker can register an arbitrary number of positions at the same trigger tick ahead of another user's position.",
+      "impact": "The attacker can delay the victim's automation for an attacker-controlled number of subsequent swaps. During the delay, a victim position can remain beyond an auto-exit or leverage threshold, and the attacker can consume the hook's action budget with failing or otherwise irrelevant actions. This creates a practical denial-of-service against timely automated risk management.",
+      "exploit_steps": [
+        "Create many accounts and positions in the same pool, and configure each position with an identical trigger tick that is ahead of a victim's trigger registration.",
+        "Use configurations that satisfy the minimum position-value requirement and place the attacker's entries before the victim's entry in the linked-list array.",
+        "Move the pool price across the shared trigger tick.",
+        "On each swap, `_afterSwap` pops and processes only 32 token IDs before stopping at `_MAX_EXECUTIONS_PER_SWAP`.",
+        "The victim's ID remains queued behind the attacker's IDs and is not executed until enough later swaps occur to drain the attacker-controlled backlog.",
+        "Continue creating a sufficiently large pre-registered backlog to extend the period during which the victim's automation is inactive."
+      ],
+      "lens": "adversarial#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Standalone AutoExit cannot repay WETH debt from native-ETH pool proceeds",
+      "severity": "medium",
+      "location": "automators/AutoExit.sol:175-189",
+      "description": "For vault-owned exits, `state.lendToken` is set directly to `Currency.wrap(vault.asset())`. The code only accepts the lend token when it exactly equals `token0` or `token1`. It does not apply the native-ETH/WETH alias used elsewhere in the system, so a vault lending WETH against a pool whose currency0 is native ETH is treated as an incompatible asset and the exit is skipped whenever debt is outstanding.",
+      "impact": "A valid debt-bearing native-ETH position backed by a WETH vault cannot be automatically exited through standalone `AutoExit`. At the configured trigger, the operator transaction reverts with `InvalidConfig`, leaving the position and debt in place and defeating the configured stop-loss or limit-order automation until the owner manually intervenes.",
+      "exploit_steps": [
+        "Configure a V4 vault whose ERC20 asset is WETH.",
+        "Deposit a native-ETH/token1 Uniswap V4 position into that vault and borrow against it.",
+        "Configure the position in standalone `AutoExit` with an active trigger and obtain the required vault transformation approval.",
+        "Move the pool to the configured exit tick and call `executeWithVault`.",
+        "At lines 177-184, `state.lendToken` is WETH while the pool currency is native ETH, so neither equality check passes.",
+        "Because the loan has debt, `AutoExit` reverts with `InvalidConfig` before debt repayment or proceeds distribution, and repeated operator attempts continue to fail."
+      ],
+      "lens": "adversarial#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Borrowers can self-liquidate through an intermediary and capture the liquidation subsidy",
+      "severity": "high",
+      "location": "vault/V4Vault.sol:917-924 and vault/V4Vault.sol:1445-1490",
+      "description": "The borrower check only rejects `msg.sender == loanOwner` and `params.recipient == loanOwner`. A borrower can deploy or use an intermediary contract, which becomes both the liquidation caller and collateral recipient while remaining controlled by the borrower. The liquidation formula intentionally charges a discounted `liquidatorCost` when `fullValue < debt * (1 + MAX_LIQUIDATION_PENALTY)`, with the difference funded by reserves or lenders. The vault therefore treats a borrower-controlled intermediary as an independent liquidator and pays it the liquidation spread.",
+      "impact": "A borrower can deliberately let a position become liquidatable, self-liquidate it through a second address, have the debt removed, and recover the collateral while paying less than its realized value. The resulting spread is paid by protocol reserves and, once reserves are exhausted, by lenders. The flash-loan helper does not prevent this: the borrower can call it through an intermediary, causing the helper to be the vault caller and the intermediary to receive the final reward.",
+      "exploit_steps": [
+        "Borrow against a position and control a separate intermediary contract or account.",
+        "Allow the position to become unhealthy while retaining positive liquidation value, for example with `fullValue` below `debt * 1.10`.",
+        "Have the intermediary call `FlashloanLiquidator.liquidate`, or directly call `V4Vault.liquidate` after funding the liquidation cost, with the intermediary as `params.recipient`.",
+        "The direct checks pass because neither `msg.sender` nor `params.recipient` equals the recorded loan owner.",
+        "The vault computes a discounted `liquidatorCost`, deletes the borrower debt, and transfers the liquidation collateral to the intermediary.",
+        "Withdraw the collateral and liquidation reward from the intermediary; the reserve-funded discount is the borrower's profit and protocol/lender loss."
+      ],
+      "lens": "adversarial#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Fee-on-transfer collateral can overcredit LiquidationEscrow and consume other beneficiaries' funds",
+      "severity": "medium",
+      "location": "vault/V4Vault.sol:1389-1398",
+      "description": "When direct surplus delivery fails, `_payLiquidationProceeds` transfers `remainder` to `liquidationEscrow` and then calls `liquidationEscrow.credit(token, owner, remainder)`. It never checks how many tokens the escrow actually received. A fee-on-transfer or recipient-sensitive collateral token can cause the escrow to receive less than `remainder` while the escrow records the full amount as claimable.",
+      "impact": "The beneficiary's claim can become permanently unclaimable because the escrow lacks the credited amount. If the escrow has other claimable balances for the same token, the overcredited beneficiary can claim against those balances, draining funds belonging to other liquidation beneficiaries or causing their claims to revert.",
+      "exploit_steps": [
+        "Use a collateral token whose transfer to the escrow charges a transfer fee or otherwise delivers fewer tokens than requested, while transfer to the loan owner is rejected or otherwise causes `_tryTransfer` to fail.",
+        "Create or control a vault loan whose liquidation generates owner surplus in that token.",
+        "Liquidate the loan so `_payLiquidationProceeds` sends the owner surplus to `LiquidationEscrow`.",
+        "The escrow receives less than `remainder`, but `credit(token, owner, remainder)` records the full amount.",
+        "Claim the credited amount; the claim either reverts due to insufficient escrow balance or consumes tokens backing other beneficiaries' claims."
+      ],
+      "lens": "adversarial#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Interest-rate changes are applied retroactively to all unaccrued debt and lender balances",
+      "severity": "medium",
+      "location": "vault/InterestRateModel.sol:setValues and vault/V4Vault.sol:_calculateGlobalInterest",
+      "description": "V4Vault applies the currently configured interest-rate model to the entire interval since lastExchangeRateUpdate. InterestRateModel.setValues can change the model without first forcing every vault to accrue at the old rates. Consequently, the next vault interaction calculates interest for the elapsed period using the new base rate, multipliers, kink, and jump rate, even though those parameters were not in effect during that period. The code comment in InterestRateModel explicitly acknowledges that changing values applies retroactively, but the contract does not enforce an accrual-before-update sequence.",
+      "impact": "A governance rate change can overcharge borrowers and over-credit lenders for time before the change, or undercharge borrowers and under-credit lenders after a rate reduction. The accounting result depends on which party interacts after the configuration change rather than on the rate actually applicable during each elapsed interval.",
+      "exploit_steps": [
+        "Set up a vault with outstanding debt and/or lender shares, and let time pass after the vault's last exchange-rate update.",
+        "Before any state-changing vault interaction accrues that interval, call InterestRateModel.setValues with materially different rates.",
+        "Call any vault function that invokes _updateGlobalInterest, such as borrow, repay, deposit, withdraw, or liquidation.",
+        "V4Vault._calculateGlobalInterest reads the new model parameters and applies them to the full elapsed interval, including the period before setValues was called."
+      ],
+      "lens": "temporal_staleness#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoRange mints using a stale pool price after its rebalance swap",
+      "severity": "medium",
+      "location": "automators/AutoRange.sol:_executeRangeChange and _mintNewPosition",
+      "description": "_executeRangeChange snapshots state.sqrtPriceX96 from slot0 before collecting liquidity and before the optional external router swap. The swap at _executeRangeChange lines 180-197 can change the same position pool's price, because the supplied router data is not restricted to a different pool. _mintNewPosition then calls _calculateLiquidity using the stale state.sqrtPriceX96 rather than rereading slot0 after the swap. The mint therefore sizes liquidity against a price that may no longer be the price at which the replacement position is created.",
+      "impact": "A route that moves the position pool between the snapshot and mint causes the replacement range to be minted with incorrect liquidity sizing and token composition. The operation can leave materially more assets idle, underfund the intended replacement position, or fail to provide the expected range-management result even when swap and amount-minimum checks pass.",
+      "exploit_steps": [
+        "Configure a position for AutoRange and invoke execute with a nonzero amountIn and swapData that performs an exact-input swap through the position's own V4 pool or otherwise changes that pool's slot0 during the router call.",
+        "During _executeRangeChange, observe that state.sqrtPriceX96 is captured before the router swap.",
+        "Allow the router swap to move the pool price.",
+        "The contract calls _mintNewPosition with the pre-swap sqrtPriceX96; _calculateLiquidity computes the replacement liquidity from that stale price.",
+        "The PositionManager mints at the post-swap price, leaving the replacement position incorrectly sized and returning the resulting imbalance as leftovers."
+      ],
+      "lens": "temporal_staleness#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Liquidation eligibility and collateral sizing use different oracle snapshots",
+      "severity": "medium",
+      "location": "vault/V4Vault.sol:liquidate and _sendPositionValue",
+      "description": "liquidate first reads live debt, fullValue, and collateralValue through _checkLoanIsHealthy and uses them to decide liquidation and calculate liquidationValue/liquidatorCost. It then performs the external asset transferFrom at lines 958-961 before calling _sendPositionValue. _sendPositionValue calls oracle.getLiquidityForValue again, which reloads the position, pool state, fees, and oracle sources. There is no snapshot binding the later liquidity sizing to the values used for the liquidation decision. If the vault asset implements a transfer callback, that callback can execute before _sendPositionValue and change a spot-based TWAP source, pool state, or fee state.",
+      "impact": "Under a reachable reentrant-token or spot-TWAP configuration, the liquidation can be authorized using one valuation and size the collateral payout using another. Depending on the direction of the change, this can over-liquidate collateral, leave insufficient collateral for the recorded debt settlement, or produce an economically incorrect liquidator/owner split.",
+      "exploit_steps": [
+        "Use a vault whose asset token performs a callback during transferFrom, and configure the oracle for a source that can change within the transaction, such as the explicitly permitted zero-second TWAP spot mode.",
+        "Call liquidate for a position that is unhealthy under the initial oracle read.",
+        "During the asset transferFrom at the start of liquidation, use the token callback to trade against the configured TWAP pool or otherwise alter the state used by the oracle.",
+        "After the callback returns, V4Vault calls _sendPositionValue, which invokes oracle.getLiquidityForValue using the changed state rather than the values used to compute liquidationValue.",
+        "The vault removes and distributes collateral according to the second valuation while retaining the first valuation's liquidation terms."
+      ],
+      "lens": "temporal_staleness#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Hook LP fee changes are applied retroactively to already-accrued fees",
+      "severity": "medium",
+      "location": "hook/RevertHookAutoLendActions.sol:_accrueProtocolFee; hook/HookFeeController.sol:quoteProtocolFees",
+      "description": "The hook stores collection timestamps and active-time checkpoints, but it does not store the LP fee rate applicable to each accrual interval. `_accrueProtocolFee` reads the live `hookFeeController.lpFeeBps()` and applies that rate to the entire `feeDelta` accumulated since `lastCollect`. The oracle-side `quoteProtocolFees` has the same behavior, reading the current `_lpFeeBps` for the whole elapsed interval. Consequently, changing the global LP fee rate reprices fees that accrued before the change.",
+      "impact": "A hook owner can increase the LP fee rate and cause existing positions to pay the higher rate on all fees accrued since their previous collection, even though those fees were earned under the prior policy. Conversely, reducing the rate causes protocol fee leakage on already-accrued fees. Depending on configuration, up to the configured gain-fee cap can be incorrectly applied to the historical interval.",
+      "exploit_steps": [
+        "Activate a position and perform a fee-collecting liquidity operation so `lastCollect` is initialized under LP fee rate A.",
+        "Allow the position to accrue LP fees without collecting them.",
+        "The hook owner calls `HookFeeController.setLpFeeBps` to change the rate from A to B.",
+        "Call a subsequent liquidity removal or fee collection for the position.",
+        "`_accrueProtocolFee` computes `feeTime` from the old `lastCollect` but multiplies the full `feeDelta` by the newly configured rate B, charging the historical fees at the wrong rate."
+      ],
+      "lens": "temporal_staleness#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Auto-lend yield fee is not locked when lending starts",
+      "severity": "medium",
+      "location": "hook/RevertHookAutoLendActions.sol:464-475",
+      "description": "`_processLendingGain` calculates the protocol fee using the live value returned by `hookFeeController.autoLendFeeBps()`. The auto-lend state records the original principal and shares, but does not snapshot the fee rate at deposit time. On withdrawal or forced exit, the current fee rate is applied to the entire positive yield, including yield earned before later governance changes.",
+      "impact": "A later increase of the global auto-lend fee can confiscate more of an existing position's accrued yield than the owner accepted when the position was deposited. A later decrease causes protocol fee leakage on yield accrued under the prior rate. The effect applies to the full gain because only the principal amount is stored, not fee-rate checkpoints.",
+      "exploit_steps": [
+        "Configure and activate auto-lend, then trigger a deposit so the position records `autoLendAmount` and shares.",
+        "Allow the ERC4626 vault shares to appreciate and generate yield.",
+        "The hook owner calls `HookFeeController.setAutoLendFeeBps` to change the fee rate.",
+        "Trigger `autoLendWithdraw` or call `autoLendForceExit`.",
+        "`_processLendingGain` computes the gain from the original principal and charges the newly configured fee rate against all accrued yield, including yield earned before the configuration change."
+      ],
+      "lens": "temporal_staleness#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Interest-rate changes are retroactively applied to the entire unaccrued vault interval",
+      "severity": "medium",
+      "location": "vault/InterestRateModel.sol:97-115; vault/V4Vault.sol:1552-1575",
+      "description": "`InterestRateModel.setValues` changes the live per-second rates without first accruing each vault. `V4Vault._calculateGlobalInterest` later reads the current model rates and applies them to `timeElapsed` since `lastExchangeRateUpdate` in one calculation. The vault therefore assumes the current rate was in effect for the entire interval, rather than applying the old rate before the configuration change and the new rate afterward.",
+      "impact": "Governance can change rates and cause borrowers to be charged, or lenders to receive, interest at the new rate for time that elapsed before the change. A rate increase can retroactively inflate existing debt and trigger unexpected health failures or liquidations; a rate decrease transfers value from lenders to borrowers. The source comment explicitly acknowledges that the caller must separately accrue in the same transaction, but `setValues` does not enforce that requirement.",
+      "exploit_steps": [
+        "Create an outstanding vault loan or deposit and leave the vault without any state-changing interaction for a period.",
+        "Before the next vault interaction, the interest-model owner calls `setValues` with materially different rates.",
+        "A borrower, lender, liquidator, or any other state-changing vault caller then causes `_updateGlobalInterest` to execute.",
+        "`_calculateGlobalInterest` uses the newly configured rates for the full interval since `lastExchangeRateUpdate`, including the time before `setValues` was called."
+      ],
+      "lens": "temporal_staleness#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Q96 price conversion floors valid extreme ratios to zero",
+      "severity": "medium",
+      "location": "oracle/V4Oracle.sol:_getReferenceTokenPriceX96/getPoolSqrtPriceX96 at lines 369-376 and _loadPositionState at lines 930-951",
+      "description": "The raw price ratio is converted with `FullMath.mulDiv(price0X96, Q96, price1X96)`, which floors before taking the square root. Any valid raw ratio below 1/Q96 becomes zero even though Uniswap's valid price domain extends down to approximately 2^-128. `getPoolSqrtPriceX96` then reverts because the computed sqrt price is below `MIN_SQRT_PRICE`, while position valuation clamps the same zero-derived sqrt price to `MIN_SQRT_PRICE`, materially changing the valuation.",
+      "impact": "Pools containing assets whose raw-unit price ratio is sufficiently small cannot be used by oracle-dependent automation, and position valuations can be systematically mispriced at the minimum tick boundary. This can cause incorrect collateral values, health checks, liquidation sizing, or permanent automation failures for otherwise valid low-value/high-decimal asset pairs.",
+      "exploit_steps": [
+        "Configure two supported tokens and feeds such that the normalized raw-unit price ratio is, for example, 2^-120, which is within Uniswap's valid price domain but below the Q96 conversion precision.",
+        "Call `getPoolSqrtPriceX96(token0, token1)` or trigger an automator path that uses it; the intermediate `mulDiv` returns zero and the function reverts with `SqrtPriceOutOfRange`.",
+        "Call `getValue` for a position in the same pair; `_loadPositionState` derives a zero price and clamps it to `MIN_SQRT_PRICE`, so the valuation is based on a different price than the configured oracle ratio."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Hook auto-lend force exit cannot recover non-redeemable ERC4626 shares",
+      "severity": "medium",
+      "location": "hook/RevertHookAutoLendActions.sol:autoLendForceExit at lines 269-290",
+      "description": "`autoLendForceExit` always calls `IERC4626(state.autoLendVault).redeem(shares, address(this), address(this))` for the entire recorded share balance. It does not check `maxRedeem`, handle a redemption limit, or transfer residual shares to the owner. A compliant ERC4626 vault may return `maxRedeem(address(this)) == 0` or less than the recorded balance and revert when the full amount is redeemed.",
+      "impact": "The position owner can be permanently unable to exit the hook's auto-lend position. The hook retains the ERC4626 shares, the lending state remains recorded, and remint migration is also blocked by `SharesOutstanding`. Vault cooldowns or permanent redemption restrictions therefore lock user funds.",
+      "exploit_steps": [
+        "Configure auto-lend and trigger `autoLendDeposit`, so the hook records shares and holds them on behalf of the position.",
+        "Cause the ERC4626 vault to impose a withdrawal limit or cooldown such that `maxRedeem(address(hook)) < recordedShares`, including the valid case where it is zero.",
+        "As the position owner, call `RevertHook.autoLendForceExit(tokenId)`.",
+        "The full-share `redeem` reverts, so the state is not cleared and no residual shares are transferred to the owner; repeat calls continue to fail while the restriction remains."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Unbounded trigger arrays enable gas-based denial of service",
+      "severity": "medium",
+      "location": "hook/lib/TickLinkedList.sol:_addToTickMapping at lines 254-269 and _unlinkTick at lines 301-337",
+      "description": "All token IDs sharing a trigger tick are stored in an unbounded dynamic array. `insert` linearly scans the entire active array to deduplicate, and removing the final active token scans the entire linked-list of ticks to unlink the node. There is no collection-size cap or constant-time membership index.",
+      "impact": "An attacker can accumulate many positions with identical trigger ticks, making later configuration, trigger migration, or trigger removal transactions increasingly expensive until they exceed the block gas limit. This can prevent other users from arming, changing, or disabling automation at the congested trigger and can delay processing of the affected positions.",
+      "exploit_steps": [
+        "Create or acquire many positions in the same pool and configure each one with a trigger resolving to the same tick.",
+        "Because `_addToTickMapping` scans all existing active IDs, each additional configuration and any victim configuration at that tick consumes progressively more gas.",
+        "Continue until a victim's `setPositionConfig`, migration, or trigger-removal transaction cannot complete within the block gas limit.",
+        "The victim's automation cannot be updated or removed without first draining the oversized collection through subsequent trigger-processing transactions."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Interest-rate parameters can be permanently floored to zero",
+      "severity": "medium",
+      "location": "vault/InterestRateModel.sol:setValues at lines 97-115",
+      "description": "Annual Q64 rate parameters are divided by `YEAR_SECS` using integer division and the floored values are stored permanently as per-second rates: `baseRatePerSecondX64 = baseRatePerYearX64 / YEAR_SECS`, and likewise for both multipliers. The function validates only upper bounds and accepts nonzero annual values smaller than `YEAR_SECS`, which all become zero.",
+      "impact": "A valid nonzero rate configuration can silently disable borrowing interest, supply interest, or both for every vault using the model until governance notices and updates the model. Borrowers can accrue no interest and lenders can receive no interest during the entire interval.",
+      "exploit_steps": [
+        "The model owner calls `setValues` with nonzero annual Q64 values below `YEAR_SECS`, for example `baseRatePerYearX64 = YEAR_SECS - 1`, `multiplierPerYearX64 = YEAR_SECS - 1`, and `jumpMultiplierPerYearX64 = YEAR_SECS - 1`.",
+        "All three stored per-second fields become zero due to integer division.",
+        "Create debt and supply in a vault using this model and advance time.",
+        "Calls to `getRatesPerSecondX64` and the vault's global-interest accrual return zero rates, so no interest is added until the configuration is corrected."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Auto-lend exact trigger boundaries are treated inconsistently",
+      "severity": "medium",
+      "location": "automators/AutoLend.sol:_validateDepositTrigger at lines 471-480 and _validateWithdrawTrigger at lines 483-499",
+      "description": "The standalone auto-lend trigger checks use asymmetric strictness. A token0-side deposit requires `currentTick < tickLower - lowerTickZone`, so equality is rejected, while an upper-side deposit accepts equality with `>=`. For withdrawals, token0-lent positions accept equality at `tickLower - lowerTickZoneWithdraw`, but token1-lent positions reject equality at `tickUpper + upperTickZoneWithdraw` because of `if (currentTick >= ...) revert NotReady()`.",
+      "impact": "At the exact configured boundary, valid out-of-range or re-entry conditions are skipped depending on the side of the position. Capital can remain in the wrong strategy leg indefinitely while the price remains pinned at the boundary, causing missed LP exposure or delayed lending yield and making automation behavior dependent on a one-tick recross.",
+      "exploit_steps": [
+        "Configure an active auto-lend position with a zero or positive withdrawal zone and trigger it so token1 is lent.",
+        "Move the pool tick exactly to `tickUpper + upperTickZoneWithdraw`.",
+        "Call `withdraw`; `_validateWithdrawTrigger` reverts with `NotReady` even though the tick is exactly at the configured withdrawal boundary.",
+        "Likewise, for a token0-side deposit, place the tick exactly at `tickLower - lowerTickZone`; `deposit` rejects the transition because the lower check is strict."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Direct flash-callback invocation bypasses the flash-loan and borrower checks",
+      "severity": "high",
+      "location": "vault/liquidation/FlashloanLiquidator.sol:96-149",
+      "description": "uniswapV3FlashCallback accepts any caller and never verifies that msg.sender is the configured flashLoanPool or that a flash loan was initiated by liquidate(). The callback decodes caller-supplied data and directly invokes vault.liquidate(), using this helper as both the liquidator and collateral recipient. In the zero-cost liquidation branch, V4Vault permits liquidation without receiving any asset because liquidatorCost can be zero when fullValue <= debt * MAX_LIQUIDATION_PENALTY. The callback then forwards all received collateral to data.liquidator. This bypasses FlashloanLiquidator.liquidate()'s borrower check and the requirement that the liquidation be funded by a flash loan.",
+      "impact": "A loan owner can directly invoke the callback for an eligible zero-cost liquidation, have the vault erase the debt while paying the collateral to the helper, and receive the collateral through data.liquidator. This lets a borrower shed debt while retaining liquidation collateral and causes the protocol reserves or lenders to absorb the loss. Any caller can also perform such liquidations without supplying the intended flash-loan transaction.",
+      "exploit_steps": [
+        "Obtain or create a vault loan whose position is unhealthy, has positive liquidationValue, and has fullValue <= debt * MAX_LIQUIDATION_PENALTY_X32 / Q32, causing V4Vault to calculate liquidatorCost == 0.",
+        "Call FlashloanLiquidator.uniswapV3FlashCallback(0, 0, encodedData) directly, without calling liquidate() or receiving a callback from a Uniswap V3 pool.",
+        "Encode the target vault and tokenId, set liquidationCost to zero, set swap0.amountIn and swap1.amountIn to zero, and set liquidator to the caller.",
+        "The helper calls vault.liquidate() with itself as msg.sender and recipient; the vault's borrower checks do not identify the actual borrower because the caller is the helper contract.",
+        "The vault transfers the liquidation collateral to the helper, which forwards the token balances to data.liquidator."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Trigger linked lists have unbounded gas growth",
+      "severity": "medium",
+      "location": "hook/lib/TickLinkedList.sol:38-65, 97-149, 254-297; hook/RevertHookTriggers.sol:316-340",
+      "description": "Trigger registration and traversal use storage arrays and linked-list walks with no protocol-level bound. _addToTickMapping scans every active token ID at a tick, _unlinkTick scans every initialized tick when removing a node, and searchFirstAfter always starts at the list head and walks until it reaches the requested cursor. Any position owner can add another trigger-bearing position, so the number of token IDs per tick and initialized ticks in a pool can grow indefinitely.",
+      "impact": "An attacker willing to create and configure many positions can make trigger registration, configuration changes, or afterSwap traversal exceed the block gas limit. Once a relevant list becomes too large, swaps that traverse it can revert from out-of-gas, preventing price movement and delaying or blocking unrelated users' automation and pool interactions.",
+      "exploit_steps": [
+        "Create many valid positions in the same pool and configure their trigger-bearing automation so that their lower or upper trigger is the same tick, or create positions with many distinct trigger ticks.",
+        "Each configuration calls RevertHookTriggers._addPositionTriggers(), which eventually performs an O(n) scan of the token ID array or linked-list insertion path.",
+        "After the list is sufficiently large, submit a swap that makes _afterSwap process that direction.",
+        "RevertHookCallbacks._afterSwap calls searchFirstAfter(), which traverses from the list head and may consume the entire transaction gas budget before reaching the cursor or trigger.",
+        "Repeat configurations or swaps remain unavailable until the attacker-controlled trigger collection is reduced."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Oracle accepts the invalid MAX_SQRT_PRICE sentinel",
+      "severity": "medium",
+      "location": "oracle/V4Oracle.sol:363-379",
+      "description": "getPoolSqrtPriceX96 rejects values greater than TickMath.MAX_SQRT_PRICE but accepts equality: `if (sqrtPriceX96 < MIN_SQRT_PRICE || sqrtPriceX96 > MAX_SQRT_PRICE)`. Uniswap's TickMath domain requires sqrtPriceX96 to be strictly less than MAX_SQRT_PRICE. When the derived oracle ratio produces exactly MAX_SQRT_PRICE, this function returns an invalid boundary value. Downstream callers such as RevertHookActionBase._validateSwapPoolPrice pass it to TickMath.getTickAtSqrtPrice(), whose valid upper bound is exclusive, causing the action or trigger path to revert.",
+      "impact": "A valid-looking boundary oracle configuration or price ratio can make oracle-based swap validation and automation paths revert. Depending on the caller, this can block hook-managed swaps, immediate actions, and trigger execution until the oracle ratio moves away from the exact boundary.",
+      "exploit_steps": [
+        "Configure token price sources whose normalized ratio makes _sqrtPriceX96FromPriceX96() return exactly TickMath.MAX_SQRT_PRICE.",
+        "Call V4Oracle.getPoolSqrtPriceX96() for that pair; the `>` check accepts the boundary and returns MAX_SQRT_PRICE.",
+        "Trigger a hook action or swap validation that calls RevertHookActionBase._validateSwapPoolPrice().",
+        "The validator calls TickMath.getTickAtSqrtPrice() with MAX_SQRT_PRICE, which is outside the strict valid domain and reverts, preventing the action."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Low-value high-decimal assets can normalize to a zero oracle price",
+      "severity": "medium",
+      "location": "oracle/V4Oracle.sol:762-781",
+      "description": "When the reference token has fewer decimals than the configured token, _normalizeChainlinkPrice() computes the Q96 raw-unit price and then performs an integer division by `10 ** (feedConfig.tokenDecimals - referenceTokenDecimals)` at line 778. The result is floored to zero whenever the raw-unit price is below that scale. For example, with a 6-decimal reference token and an 18-decimal counterpart, a sufficiently cheap but valid counterpart asset can have a nonzero human price while its normalized raw-unit Q96 price becomes zero.",
+      "impact": "The oracle treats the asset as having zero value. getPoolSqrtPriceX96() can revert with SqrtPriceOutOfRange or division-by-zero when that zero price is used in a pair ratio, while position valuation and collateral checks assign no value to the asset. Owners of legitimate low-value assets cannot configure or borrow against positions containing them, and existing vault operations involving such positions can become unavailable.",
+      "exploit_steps": [
+        "Use a reference token with 6 decimals and configure an 18-decimal token with a valid Chainlink price that is positive but sufficiently small in human terms.",
+        "Call an oracle read for the 18-decimal token; the Chainlink price is normalized and then divided by 10**12 at line 778.",
+        "Choose the price so the pre-division Q96 value is below 10**12; Solidity integer division stores priceX96 as zero.",
+        "Use the token in getPoolSqrtPriceX96(), getValue(), or a vault health check; the zero price either makes the pair ratio invalid or makes the position collateral value zero."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "",
+      "poc": null
+    }
+  ]
+}
