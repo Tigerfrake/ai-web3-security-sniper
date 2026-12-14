@@ -1,16 +1,4 @@
-# AI for Web3 Security: Zero to Hero
-
-A hands-on course that takes you from *"how do I start with AI in web3 security?"*
-to building, measuring, and improving your own AI bug-hunting harness around a
-frontier model.
-
-You don't get a finished tool. You become someone who builds and improves these
-systems — and who keeps going long after the last module.
-
 ## The arc
-
-Same target codebase (SecondSwap) scanned across all four modules. The detection
-curve climbs from *a few* bugs to *most*.
 
 - **Module 1 — your first harness.** One reasoning agent → structured findings.
   Honest baseline on the target: catches a few.
@@ -24,7 +12,7 @@ curve climbs from *a few* bugs to *most*.
   honestly, plus the self-improvement loop handed over as a transferable method.
   Not built in this repo yet.
 
-## The tool you build: `lucid`
+## `lucid:`
 
 One Python package that grows a module at a time. Built on the raw model API —
 for pedagogy (learn the primitives), determinism (code doesn't improvise), and
