@@ -1,0 +1,966 @@
+{
+  "_meta": {
+    "target": "/home/tigefrake/Documents/Web3/Contests/Cantina/v4lend/src/automators",
+    "codebase_chars": 116343,
+    "mode": "lenses-judged",
+    "model": "openai/gpt-5.6-luna"
+  },
+  "findings": [
+    {
+      "title": "AutoLend deposits are vulnerable to ERC4626 share-price inflation attacks",
+      "severity": "high",
+      "location": "AutoLend.sol:203-213",
+      "description": "The contract deposits the entire idle balance into the configured ERC4626 vault with `lendVault.deposit(idleAmount, address(this))` but supplies no minimum-share constraint and only checks that the returned share amount is nonzero. A permissionless vault attacker can seed shares and donate assets to inflate the vault exchange rate before the operator's deposit. The position then receives a nonzero but severely under-valued share balance, while the attacker-owned shares capture part of the victim's deposit.",
+      "impact": "A front-runner can extract a substantial portion of the idle liquidity removed from a user's position. The loss is recorded as the user's lending principal and is realized when the position is withdrawn or force-exited.",
+      "exploit_steps": [
+        "Ensure the configured ERC4626 vault is empty or otherwise susceptible to share-price inflation and that a user's configured position is ready for `deposit`.",
+        "Calculate the position's expected `idleAmount` from its liquidity and current pool state.",
+        "Front-run the operator's `AutoLend.deposit` transaction by depositing a small amount into the vault to obtain shares, then donating a calibrated amount of the vault asset directly to the vault so that the victim's deposit will mint only one or another very small nonzero number of shares.",
+        "Allow the operator's `deposit` call to remove the user's liquidity and execute `lendVault.deposit(idleAmount, address(this))`; the only protection is `shares == 0`, so the transaction succeeds when the victim receives a small nonzero share amount.",
+        "Redeem the attacker's pre-existing shares from the vault. The redemption includes a material fraction of the victim's deposited assets, leaving the user's recorded shares worth substantially less than the removed liquidity."
+      ],
+      "lens": "external_calls#1, adversarial#1, adversarial#2",
+      "judge_note": "3 pass(es): external_calls#1, adversarial#1, adversarial#2. Condition: The configured ERC4626 vault is susceptible to donation-based share-price inflation and lacks effective virtual-share or equivalent protection. AutoLend deposits without a minimum-share or preview check, allowing a permissionless donor to inflate the exchange rate and make a user's deposit receive severely undervalued shares or zero shares. The latter case also provides a repeatable deposit-griefing path.",
+      "poc": null
+    },
+    {
+      "title": "Leverage-up can leave borrowed assets outside the collateral position",
+      "severity": "medium",
+      "location": "AutoLeverage.sol:_leverageUp (lines 223-286) and AutoLeverage.sol:_execute (lines 197-212)",
+      "description": "The function borrows the full `borrowAmount`, but never requires the operator-provided `amountIn0` and `amountIn1` to consume that borrow or otherwise accounts for the unused lend-token balance. The swap inputs are entirely operator-controlled, and any leftover lend-token balance is swept to the position owner at `_execute` lines 199-202. The only final check is `landsWithinTolerance`, which validates the debt/collateral ratio but does not require the borrowed assets to have been converted into collateral or repaid.",
+      "impact": "A leverage-up execution can increase the vault debt by the full borrow amount while adding little or no collateral. The unused borrowed assets are transferred to the position owner, leaving the vault with an undercollateralized loan and potentially causing losses when the position is liquidated. This is reachable whenever the configured tolerance accepts the resulting ratio and the increase-liquidity call can complete using fees or a small swap.",
+      "exploit_steps": [
+        "Configure a vault-owned position for leverage-up with a tolerance wide enough to accept a ratio that is above the target after only a partial collateral increase.",
+        "Have an authorized operator call `execute` with `leverageUp = true` and swap parameters whose total input is materially less than the amount borrowed, including zero or a small amount where the position has enough collected fees for the increase-liquidity call to succeed.",
+        "The vault borrows the full `borrowAmount` at `_leverageUp` line 233, but only the requested swap inputs are converted into pool tokens.",
+        "The unused lend-token borrow remains on the automator and is transferred to `vault.ownerOf(tokenId)` by `_execute`.",
+        "The vault debt remains increased by the full borrow amount, while the collateral reflects only the liquidity actually added; if the ratio tolerance passes, execution succeeds without any reconciliation of the unused borrow."
+      ],
+      "lens": "accounting#1",
+      "judge_note": "1 pass(es): accounting#1. Condition: The vault asset is not one of the pool currencies, borrowed funds are not swapped into collateral, and the tolerance check still accepts the resulting ratio. Leverage-up borrows the full target amount but does not require the operator-provided swaps to consume it. For a third-token lend asset, the unconverted balance is swept to the position owner while the vault debt remains increased.",
+      "poc": null
+    },
+    {
+      "title": "Leverage-down credits fee balances toward repayment without requiring them to be repaid",
+      "severity": "medium",
+      "location": "AutoLeverage.sol:_leverageDown (lines 300-366)",
+      "description": "`netFeeLendValue` is subtracted from the target repayment amount at lines 304-308 as though the net collected fees will be converted into the lend token. However, the subsequent swaps use only the operator-supplied `params.amountIn0` and `params.amountIn1` at lines 342-356; there is no requirement that these amounts consume the fee balances or that the credited fee value is actually included in `lendAmount`. Any unconsumed fee balance is later swept to the position owner by `_execute`, while the vault receives less repayment than the sizing calculation assumed.",
+      "impact": "The position can remain more leveraged than the repayment plan represents: liquidity removal is reduced by the value of fees, but those fees can be sent to the owner instead of being used to repay debt. The vault suffers a debt-repayment shortfall, and the final ratio guard does not enforce that the fee value was actually applied to repayment; it only checks whether the resulting ratio falls within the configured tolerance.",
+      "exploit_steps": [
+        "Configure a vault position for leverage-down with oracle slippage protection enabled and collect nonzero fees, including fees in a pool token that is not the vault lend token.",
+        "Call `execute` with a repayment route that swaps only the liquidity-removal proceeds and leaves the collected fee balance untouched.",
+        "`_leverageDown` values the net fees through `_quoteConservativeLendValue` and subtracts that value from `repayAmount` before calculating `liquidityToRemove`.",
+        "The function removes less liquidity than would otherwise be required, while the operator-supplied swaps do not convert the fee balance into the lend token.",
+        "The vault is repaid only from the converted proceeds, and the untouched fee balance is swept to the position owner. If the configured tolerance accepts the remaining ratio, execution succeeds with the debt higher than the fee-adjusted plan assumed."
+      ],
+      "lens": "accounting#1",
+      "judge_note": "1 pass(es): accounting#1. Condition: The lend asset is outside the pool currencies and the operator does not convert the fee balances into the lend token. Leverage-down subtracts conservative fee value from the repayment and liquidity-removal plan, but only operator-supplied swap amounts are actually converted and repaid. The credited fees can instead be swept to the owner, leaving debt higher than the plan assumes.",
+      "poc": null
+    },
+    {
+      "title": "AutoLend shares become unrecoverable after the NFT leaves its original owner",
+      "severity": "medium",
+      "location": "AutoLend.sol:216-219, AutoLend.sol:248 and AutoLend.sol:368-377",
+      "description": "After `deposit`, the lend shares are held by AutoLend and keyed by `tokenId`. `withdraw` rejects any position whose current NFT owner is a registered vault through `_requireNonVaultPosition`. The recovery path `forceExit` independently requires `msg.sender` to equal the current NFT owner. If the NFT is subsequently deposited into a vault, no owner account can satisfy `forceExit`, while the normal withdrawal path is explicitly blocked. Burning the now-empty NFT is even worse because both paths call `ownerOf` and revert.",
+      "impact": "The ERC4626 shares attributed to the position can become permanently locked in AutoLend, along with any accrued value, when the NFT is later used as vault collateral or burned. The strategy has no migration or vault-assisted recovery path.",
+      "exploit_steps": [
+        "Configure an AutoLend position and execute `deposit`, leaving a nonzero `lendStates[tokenId].shares` balance.",
+        "Transfer the now-liquidity-free NFT into a registered vault as collateral, or burn the empty position NFT.",
+        "When the position is otherwise eligible, have an operator call `withdraw`; `_requireNonVaultPosition` reverts for a vault-owned NFT, and `ownerOf` reverts for a burned NFT.",
+        "Have the former position owner call `forceExit`; it reverts because the current owner is the vault, or because `ownerOf` no longer succeeds.",
+        "The shares remain recorded as custodied by AutoLend with no callable recovery path."
+      ],
+      "lens": "accounting#1, accounting#2, lifecycle#1, lifecycle#2, access_control#1, math_precision#1, math_precision#2, admin_config#1, adversarial#2, temporal_staleness#1, edge_case_boundary#1",
+      "judge_note": "11 pass(es): accounting#1, accounting#2, lifecycle#1, lifecycle#2, access_control#1, math_precision#1, math_precision#2, admin_config#1, adversarial#2, temporal_staleness#1, edge_case_boundary#1. Condition: A lent NFT is transferred to a registered vault without a forwarding/recovery path, or the emptied NFT is burned. AutoLend rejects withdrawals for vault-owned NFTs and authorizes forceExit only to the current NFT owner; burning makes ownerOf revert entirely. Thus the recorded shares can become inaccessible until the vault returns or actively exits the position, with burning being the self-inflicted variant.",
+      "poc": null
+    },
+    {
+      "title": "Exact-input swap delta signs are inverted",
+      "severity": "medium",
+      "location": "AuctionArbExecutor.sol:_amountsForExactInput (lines 138-147)",
+      "description": "Uniswap v4 returns a positive delta for the exact-input currency owed by the caller and a negative delta for the output currency received by the caller. The helper requires the opposite shape: for zeroForOne it reverts when delta0 is nonnegative or delta1 is nonpositive, and for oneForZero it reverts when delta1 is nonnegative or delta0 is nonpositive.",
+      "impact": "Every normal exact-input route reverts at _amountsForExactInput, so the executor cannot complete arbitrage routes or settle the intended profit. An admitted auction or lease executor becomes unusable.",
+      "exploit_steps": [
+        "Deploy or admit AuctionArbExecutor and configure a valid ERC20 Uniswap v4 pool route.",
+        "Have the owner call executeV4Route with a nonzero exact-input hop.",
+        "PoolManager.swap returns a positive input delta and a negative output delta for the hop.",
+        "The helper reverts on the sign checks at lines 141 or 145, preventing the route from completing."
+      ],
+      "lens": "accounting#2",
+      "judge_note": "1 pass(es): accounting#2. For normal exact-input V4 swaps, the input currency delta is positive and the output delta is negative, but _amountsForExactInput requires the opposite signs. Consequently, ordinary exact-input routes revert before profit settlement.",
+      "poc": null
+    },
+    {
+      "title": "Full AutoLend withdrawal can leave stale active configuration",
+      "severity": "medium",
+      "location": "AutoLend.sol:withdraw (lines 328-343)",
+      "description": "When all shares are redeemed, the function deletes lendStates[tokenId] and decrements vaultPositionCount, but it only deletes positionConfigs[tokenId] inside the newTokenId > 0 branch. If AutoLendLib.planOneSidedReentry returns addToExisting=true, newTokenId remains zero and the original configuration is never cleared.",
+      "impact": "A position that has fully exited lending remains marked with an active AutoLend configuration despite having no lend state. An authorized operator can later call deposit again without a fresh owner configuration. If the NFT is subsequently transferred to another owner who has granted the automator approval, the stale configuration can cause that owner's position to be automatically removed and lent under the previous owner's settings.",
+      "exploit_steps": [
+        "The position owner configures AutoLend and deposits the out-of-range position.",
+        "When the withdrawal trigger is reached, call withdraw for the full remaining share balance.",
+        "Use a range and current tick for which planOneSidedReentry returns addToExisting=true, so newTokenId is zero.",
+        "Observe that lendStates[tokenId] is deleted at line 331 but positionConfigs[tokenId] is not deleted because lines 337-343 are skipped.",
+        "After the position later becomes eligible for deposit again, an authorized operator calls deposit and AutoLend accepts the stale configuration without the owner reconfiguring the strategy."
+      ],
+      "lens": "accounting#2",
+      "judge_note": "1 pass(es): accounting#2. Condition: A full withdrawal re-enters liquidity on the existing NFT with addToExisting=true, and the NFT is later reused or transferred with automator approval. When newTokenId remains zero, full withdrawal deletes lend state but does not delete the original position configuration. The stale active configuration can authorize a later deposit without a fresh configuration for the current owner.",
+      "poc": null
+    },
+    {
+      "title": "AutoExit cannot repay debt for native-ETH pools using a WETH vault",
+      "severity": "medium",
+      "location": "AutoExit.sol:178-188",
+      "description": "For vault-owned positions, the lend token is set to Currency.wrap(vault.asset()). A vault holding native-ETH collateral normally reports WETH as its ERC4626 asset, while a Uniswap pool containing native ETH represents that currency as address(0). The equality checks at lines 183-184 therefore fail even though WETH is the wrapped representation of the pool's native currency. When debt is nonzero, execution unconditionally reverts with InvalidConfig before _settleVaultDebt is called. The repayment route fields cannot fix this because the function rejects the position before attempting conversion.",
+      "impact": "A vault-owned position containing native ETH cannot be automatically exited while it has outstanding debt. At a trigger tick, every AutoExit execution reverts, leaving the position and debt outstanding and potentially exposing the user to continued interest, liquidation, or other vault health consequences.",
+      "exploit_steps": [
+        "Create or use a registered vault whose asset is WETH.",
+        "Deposit a position into that vault whose pool contains native ETH (Currency.wrap(address(0))) and another token, and ensure the position has positive vault debt.",
+        "Configure AutoExit for the position and move the pool tick to either configured trigger boundary.",
+        "Have an authorized operator call executeWithVault, allowing the vault to invoke execute.",
+        "The function sets lendToken to WETH, finds that it equals neither the native-ETH pool currency nor the other token, observes debt > 0, and reverts with InvalidConfig before any debt repayment or exit can occur."
+      ],
+      "lens": "lifecycle#1, math_precision#2, external_calls#2, adversarial#2, edge_case_boundary#1, edge_case_boundary#2",
+      "judge_note": "6 pass(es): lifecycle#1, math_precision#2, external_calls#2, adversarial#2, edge_case_boundary#1, edge_case_boundary#2. Condition: The position is vault-owned, the pool contains native ETH, the vault asset is WETH, and outstanding debt is nonzero. AutoExit compares Currency.wrap(address(0)) with Currency.wrap(WETH) without normalizing the wrapped/native pair. It therefore reverts before debt settlement and cannot complete the configured exit.",
+      "poc": null
+    },
+    {
+      "title": "AutoRange calculates mint liquidity from a stale pool price",
+      "severity": "medium",
+      "location": "AutoRange.sol:142-213 and AutoRange.sol:287-317",
+      "description": "AutoRange snapshots slot0 before collecting/removing liquidity and before the optional router swap. The cached `state.sqrtPriceX96` is then passed to `_calculateLiquidity`, even though `params.amountIn` can execute a swap against the same pool and materially change its price before the replacement mint. `PositionManager.modifyLiquidities` calculates the actual token requirements at the post-swap pool price, so the liquidity amount computed from the old price can exceed the available token balances and make the mint revert, or can understate liquidity and create a replacement position with a materially different amount/range than intended.",
+      "impact": "A normal rebalance route can become permanently or repeatedly unexecutable whenever its own swap moves the pool price enough, causing a denial of the range-replacement strategy. If the mint does not revert, the replacement can receive less liquidity than the available proceeds support and leave the position outside the intended post-swap allocation.",
+      "exploit_steps": [
+        "Configure an AutoRange position and wait until its range-change trigger is satisfied.",
+        "Call `execute` with `amountIn > 0` and `swapData` that swaps through the position's pool, moving its sqrt price substantially.",
+        "The contract snapshots `sqrtPriceX96` before the swap, removes liquidity, executes the swap, and then computes mint liquidity using the stale snapshot.",
+        "The PositionManager attempts to mint that liquidity at the new pool price; if the stale-price calculation overstates the required side, the mint reverts, preventing the position migration, otherwise it mints using a stale liquidity estimate."
+      ],
+      "lens": "lifecycle#1, math_precision#1, math_precision#2, temporal_staleness#1, temporal_staleness#2",
+      "judge_note": "5 pass(es): lifecycle#1, math_precision#1, math_precision#2, temporal_staleness#1, temporal_staleness#2. Condition: The rebalance swap moves the same pool price enough that post-swap token requirements differ materially from the pre-swap calculation. AutoRange snapshots sqrtPriceX96 before collecting liquidity and executing the optional swap, then sizes the replacement mint using that stale price. The mint can revert for insufficient balances or mint less liquidity than the post-swap balances support.",
+      "poc": null
+    },
+    {
+      "title": "AutoCollect executes positions without an owner configuration",
+      "severity": "medium",
+      "location": "AutoCollect.sol:106-117",
+      "description": "execute() validates only that msg.sender is an authorized operator or an authorized vault callback, then loads positionConfigs[tokenId] and proceeds. It never verifies that the position was configured by its owner. Because PositionConfig has no active flag, an unconfigured position receives the zero-value configuration and remains executable. This bypasses the documented requirement that positions be approved and configured before automation, and also means an owner cannot disable automation by resetting the configuration to zero values.",
+      "impact": "An authorized operator can force collection, harvesting, compounding, liquidity mutation, and operator-supplied hook execution on any directly owned position for which the automator has approval, even when the owner never opted that position into AutoCollect or intended to disable it. In AUTO_COLLECT mode, the operator can force accrued fees back into liquidity; in harvest modes, the operator can choose the destination mode and swap parameters.",
+      "exploit_steps": [
+        "A position owner approves AutoCollect for a position NFT but does not call configToken for that tokenId, or resets the configuration fields to zero intending to disable automation.",
+        "The authorized operator calls execute() for that tokenId with mode AUTO_COLLECT or a harvest mode, rewardX64 set to zero, and otherwise valid parameters.",
+        "_validateExecuteCaller() succeeds because the caller is an enabled operator and the NFT is not held by a registered vault.",
+        "execute() reads the zero-value positionConfigs[tokenId] without rejecting it, collects the position fees, and performs the operator-selected collection or compounding operation."
+      ],
+      "lens": "access_control#1",
+      "judge_note": "1 pass(es): access_control#1. Condition: The position owner has approved AutoCollect and an authorized operator invokes execute without an active configuration. AutoCollect never verifies that positionConfigs[tokenId] is configured, so a zero-value configuration remains executable. Resetting configuration to zero values also does not revoke the operator's ability to collect or mutate the position.",
+      "poc": null
+    },
+    {
+      "title": "AutoLeverage validates direction against a pre-collection leverage ratio",
+      "severity": "medium",
+      "location": "AutoLeverage.sol:137-154 and AutoLeverage.sol:168-195",
+      "description": "The contract computes `currentRatio`, checks the rebalance threshold, and validates `params.leverageUp` before the external zero-liquidity `_decreaseLiquidity` call. That call collects fees and can change the vault's loan valuation. The code subsequently refreshes `currentDebt`, `fullValue`, and `collateralValue` from `vault.loanInfo`, but never recomputes the ratio or rechecks the threshold and direction against those refreshed values.",
+      "impact": "When fee collection changes the vault valuation enough to move the position into the configured tolerance band or across the target ratio, the contract can still perform the originally selected leverage-up or leverage-down operation. This can cause an unnecessary borrow, liquidity removal, repayment, and automation reward charge, or make the operation revert only after consuming the operator's execution opportunity.",
+      "exploit_steps": [
+        "Configure a vault position whose leverage ratio is just outside the rebalance threshold and select the corresponding direction.",
+        "Accrue enough position fees that collecting them changes the vault's reported collateral or full value materially.",
+        "Call `execute` so the initial ratio and direction checks pass.",
+        "The zero-liquidity decrease collects the fees, after which `vault.loanInfo` reports a ratio that is now within the threshold or no longer matches the requested direction.",
+        "Because the checks are not repeated, the contract continues into `_leverageUp` or `_leverageDown` and performs the rebalance using the changed state."
+      ],
+      "lens": "temporal_staleness#2",
+      "judge_note": "1 pass(es): temporal_staleness#2. Condition: Fee collection changes the vault valuation enough to cross the configured threshold or reverse the leverage direction. AutoLeverage validates readiness and direction before collecting fees, then refreshes valuation without recomputing those checks. It can consequently execute an outdated leverage-up or leverage-down plan and incur unnecessary position changes and rewards.",
+      "poc": null
+    },
+    {
+      "title": "Rebasing ERC4626 shares can permanently lock AutoLend positions",
+      "severity": "low",
+      "location": "AutoLend.sol:382-418 and AutoLend.sol:262-335",
+      "description": "AutoLend stores a fixed raw share count in `lendStates[tokenId].shares` and `custodiedShares[vault]`. If the ERC4626 share token rebases downward, the contract's actual share balance can become lower than the recorded share count. `forceExit` computes `residualShares = state.shares - sharesToRedeem`, redeems the currently available shares, and then unconditionally transfers the residual recorded shares at line 417. After a downward rebase, that transfer exceeds the contract's balance and reverts. The partial `withdraw` path similarly records a residual share amount after redeeming the available balance, after which future withdrawals can no longer redeem or transfer the missing shares.",
+      "impact": "A negative rebase or other elastic-share balance decrease can make the user's AutoLend shares permanently inaccessible. `forceExit` cannot complete because the residual transfer reverts, while subsequent withdrawals either see no redeemable shares or retain an unbacked residual state.",
+      "exploit_steps": [
+        "Configure an ERC4626 vault whose share token is rebasing or otherwise capable of reducing holder balances independently of transfers.",
+        "Execute `AutoLend.deposit` for a position so that `lendStates[tokenId].shares` records `S` shares.",
+        "Trigger a negative rebase that reduces the automator's actual vault-share balance below `S`.",
+        "Call `forceExit(tokenId)`: `maxRedeem` returns at most the reduced balance, `residualShares` remains positive, and the final `safeTransfer` of the recorded residual shares reverts because the contract does not own that many shares.",
+        "Alternatively, call `withdraw(tokenId)` to redeem the currently available shares. The contract records `state.shares - sharesToRedeem` as a residual even if the actual balance is zero, causing all later withdrawal and force-exit attempts to fail."
+      ],
+      "lens": "external_calls#1, external_calls#2",
+      "judge_note": "2 pass(es): external_calls#1, external_calls#2. Condition: The configured ERC4626 share token is elastic or otherwise suffers a downward balance reduction after AutoLend records the share amount. AutoLend treats recorded shares as fixed and can attempt to transfer residual shares that no longer exist after a downward rebase or slash, causing forceExit to revert and stranding the position. This depends on exotic non-standard share-token behavior.",
+      "poc": null
+    },
+    {
+      "title": "Protocol fee recipient can redirect fees to the automator or brick native executions",
+      "severity": "low",
+      "location": "Automator.sol:67-72, Automator.sol:105-126, Automator.sol:146-155",
+      "description": "setProtocolFeeRecipient only rejects the zero address and permits the recipient to equal address(this) or any non-payable contract. If the recipient is the automator itself, an ERC20 self-transfer in _sendProtocolFee leaves the fee in the automator, after which _sendRemainingBalances or _sendSweepableBalances transfers that reserved fee to the position owner. For native currency, the self-call (or a call to any non-payable recipient) fails because the automator has no payable receive/fallback, causing the entire automation transaction to revert.",
+      "impact": "The protocol can silently lose all protocol fees for ERC20 executions to position owners, or all native-currency executions with nonzero fees can be denied until the owner changes the recipient.",
+      "exploit_steps": [
+        "The Automator owner calls setProtocolFeeRecipient(address(automator)) or sets it to a contract without a payable receive function.",
+        "An operator executes an automation that calculates a nonzero protocol fee.",
+        "For an ERC20 pair, _sendProtocolFees performs a token self-transfer and the subsequent remaining-balance sweep sends the reserved fee to the position owner.",
+        "For a native-currency pair, _transferToken calls the non-payable recipient with value and reverts, so the automation cannot complete."
+      ],
+      "lens": "admin_config#1, admin_config#2",
+      "judge_note": "2 pass(es): admin_config#1, admin_config#2. Condition: The owner configures the protocol fee recipient as the automator itself or as a non-payable/reverting contract. Native fee transfers then revert and brick executions, while an ERC20 self-recipient leaves the reserved fee in the automator to be swept to the position owner. This is a trusted administrative misconfiguration with a recoverable fix.",
+      "poc": null
+    },
+    {
+      "title": "Unbounded int24 tick-zone arithmetic causes valid AutoLend configurations to revert",
+      "severity": "low",
+      "location": "AutoLend.sol:472-500",
+      "description": "The configuration accepts any nonnegative int24 zone value, but execution performs checked int24 arithmetic in `tickUpper + config.upperTickZone`, `tickLower - config.lowerTickZone`, `tickLower - config.lowerTickZoneWithdraw`, and `tickUpper + config.upperTickZoneWithdraw`. A valid pool tick near the int24 range combined with a large, valid int24 zone overflows and reverts instead of saturating or widening the trigger range.",
+      "impact": "Boundary configurations can permanently make deposit or withdraw automation revert for the position. For example, a maximum upper zone overflows for every normal Uniswap tick, so the operator cannot execute the corresponding AutoLend leg until the owner changes the configuration.",
+      "exploit_steps": [
+        "Configure a position with `upperTickZone = type(int24).max` and otherwise valid nonnegative zones.",
+        "Call deposit while the position is eligible for processing.",
+        "The expression `tickUpper + config.upperTickZone` overflows as an int24 and reverts before the trigger decision is made.",
+        "Alternatively, configure `lowerTickZoneWithdraw = type(int24).max` for a token-0-lent state and call withdraw; `tickLower - config.lowerTickZoneWithdraw` underflows and reverts."
+      ],
+      "lens": "admin_config#1, edge_case_boundary#1",
+      "judge_note": "2 pass(es): admin_config#1, edge_case_boundary#1. Condition: An active AutoLend configuration uses a large valid int24 zone whose addition or subtraction overflows for the position ticks. The configuration only checks that zones are nonnegative, while execution performs checked int24 arithmetic. Such a configuration makes deposit or withdrawal revert until the owner replaces it.",
+      "poc": null
+    },
+    {
+      "title": "AuctionArbExecutor accepts a zero pool manager and is permanently unusable",
+      "severity": "low",
+      "location": "AuctionArbExecutor.sol:58-60",
+      "description": "The constructor assigns _poolManager to the immutable poolManager without checking that it is nonzero or that it contains contract code. executeV4Route unconditionally calls poolManager.unlock and ABI-decodes its return value. A zero or non-contract address cannot provide the unlock result, and there is no setter or recovery path because the dependency is immutable.",
+      "impact": "A deployment with an invalid pool manager is permanently unable to execute any route, with no way to repair the deployed executor or recover its admitted role.",
+      "exploit_steps": [
+        "Deploy AuctionArbExecutor with address(0) or an EOA as _poolManager.",
+        "The owner calls executeV4Route with any otherwise valid route.",
+        "The external unlock call produces no valid ABI-encoded uint256 return value, so the call or decode reverts.",
+        "Because poolManager is immutable, every future route execution remains unusable."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "1 pass(es): admin_config#1. Condition: The executor is deployed with a zero or non-contract pool manager address. The immutable dependency is used for unlock without constructor validation, so an invalid deployment cannot execute routes and cannot be repaired after deployment. This requires a trusted deployment mistake.",
+      "poc": null
+    },
+    {
+      "title": "AutoLend withdrawal re-enters using a stale price and tick",
+      "severity": "low",
+      "location": "AutoLend.sol:254-272 and AutoLend.sol:291-321",
+      "description": "`withdraw` reads `sqrtPriceX96` and `currentTick` before calling the external ERC4626 vault's `redeem`. It then uses those cached values to choose the re-entry plan and calculate liquidity. An ERC4626 `redeem` call is arbitrary external code and can perform a pool swap or otherwise cause the relevant pool price to move before the position is re-entered.",
+      "impact": "The withdrawal can plan a one-sided re-entry for the wrong market state, calculate an invalid or excessive liquidity amount, and revert or re-enter with materially less liquidity than the redeemed assets support. This can repeatedly deny automated withdrawals while the position is eligible.",
+      "exploit_steps": [
+        "Configure AutoLend with an ERC4626 vault whose `redeem` implementation can execute a swap against the position's pool before returning.",
+        "Move the position into its withdrawal zone and call `withdraw`.",
+        "Allow the function to snapshot the pool price and tick at lines 254-255.",
+        "During `redeem`, move the pool price across the planned re-entry state or materially change it.",
+        "Observe that `AutoLendLib.planOneSidedReentry` and `_calculateLiquidity` still use the pre-redemption tick and price, causing an invalid/reverting re-entry or an incorrectly sized position."
+      ],
+      "lens": "temporal_staleness#1",
+      "judge_note": "1 pass(es): temporal_staleness#1. Condition: The configured ERC4626 vault's redeem call changes the relevant pool price before AutoLend performs its re-entry. AutoLend caches price and tick before the arbitrary external redeem call and uses them for re-entry planning and liquidity sizing. A vault implementation that moves the pool can therefore cause an incorrect or reverting re-entry, but the condition depends on unusual external vault behavior.",
+      "poc": null
+    },
+    {
+      "title": "Token-1 AutoLend withdrawal rejects the exact upper-zone boundary",
+      "severity": "low",
+      "location": "AutoLend.sol:484-500",
+      "description": "The token-1 withdrawal path reverts when currentTick >= tickUpper + upperTickZoneWithdraw. Consequently, the exact configured upper withdrawal boundary is treated as not ready. The token-0 path uses the opposite inequality and accepts its exact boundary (`currentTick >= tickLower - lowerTickZoneWithdraw`), and deposit treats the upper boundary as inclusive (`currentTick >= tickUpper + upperTickZone`).",
+      "impact": "An operator cannot withdraw a token-1-lent position at the exact upper withdrawal threshold. If price moves away immediately afterward, the position may remain outside the withdrawal zone and continue to be unavailable for re-entry until price returns, delaying access to the lent funds.",
+      "exploit_steps": [
+        "Deposit a position while it is above range so that token1 is recorded as the lent token.",
+        "Configure upperTickZoneWithdraw to N.",
+        "Move the pool tick to exactly tickUpper + N.",
+        "Call withdraw; _validateWithdrawTrigger reaches the token-1 branch and reverts with NotReady because the comparison uses >= instead of >."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "1 pass(es): edge_case_boundary#1. Condition: The current tick is exactly tickUpper plus the configured token-1 withdrawal zone. The token-1 withdrawal guard uses a rejecting >= comparison, so the exact boundary is treated as not ready while the token-0 path accepts its corresponding boundary. This causes a narrow, recoverable delay rather than fund loss.",
+      "poc": null
+    }
+  ],
+  "rejected": [],
+  "raw_findings": [
+    {
+      "title": "Leverage-up can leave borrowed assets outside the collateral position",
+      "severity": "high",
+      "location": "AutoLeverage.sol:_leverageUp (lines 223-286) and AutoLeverage.sol:_execute (lines 197-212)",
+      "description": "The function borrows the full `borrowAmount`, but never requires the operator-provided `amountIn0` and `amountIn1` to consume that borrow or otherwise accounts for the unused lend-token balance. The swap inputs are entirely operator-controlled, and any leftover lend-token balance is swept to the position owner at `_execute` lines 199-202. The only final check is `landsWithinTolerance`, which validates the debt/collateral ratio but does not require the borrowed assets to have been converted into collateral or repaid.",
+      "impact": "A leverage-up execution can increase the vault debt by the full borrow amount while adding little or no collateral. The unused borrowed assets are transferred to the position owner, leaving the vault with an undercollateralized loan and potentially causing losses when the position is liquidated. This is reachable whenever the configured tolerance accepts the resulting ratio and the increase-liquidity call can complete using fees or a small swap.",
+      "exploit_steps": [
+        "Configure a vault-owned position for leverage-up with a tolerance wide enough to accept a ratio that is above the target after only a partial collateral increase.",
+        "Have an authorized operator call `execute` with `leverageUp = true` and swap parameters whose total input is materially less than the amount borrowed, including zero or a small amount where the position has enough collected fees for the increase-liquidity call to succeed.",
+        "The vault borrows the full `borrowAmount` at `_leverageUp` line 233, but only the requested swap inputs are converted into pool tokens.",
+        "The unused lend-token borrow remains on the automator and is transferred to `vault.ownerOf(tokenId)` by `_execute`.",
+        "The vault debt remains increased by the full borrow amount, while the collateral reflects only the liquidity actually added; if the ratio tolerance passes, execution succeeds without any reconciliation of the unused borrow."
+      ],
+      "lens": "accounting#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Leverage-down credits fee balances toward repayment without requiring them to be repaid",
+      "severity": "medium",
+      "location": "AutoLeverage.sol:_leverageDown (lines 300-366)",
+      "description": "`netFeeLendValue` is subtracted from the target repayment amount at lines 304-308 as though the net collected fees will be converted into the lend token. However, the subsequent swaps use only the operator-supplied `params.amountIn0` and `params.amountIn1` at lines 342-356; there is no requirement that these amounts consume the fee balances or that the credited fee value is actually included in `lendAmount`. Any unconsumed fee balance is later swept to the position owner by `_execute`, while the vault receives less repayment than the sizing calculation assumed.",
+      "impact": "The position can remain more leveraged than the repayment plan represents: liquidity removal is reduced by the value of fees, but those fees can be sent to the owner instead of being used to repay debt. The vault suffers a debt-repayment shortfall, and the final ratio guard does not enforce that the fee value was actually applied to repayment; it only checks whether the resulting ratio falls within the configured tolerance.",
+      "exploit_steps": [
+        "Configure a vault position for leverage-down with oracle slippage protection enabled and collect nonzero fees, including fees in a pool token that is not the vault lend token.",
+        "Call `execute` with a repayment route that swaps only the liquidity-removal proceeds and leaves the collected fee balance untouched.",
+        "`_leverageDown` values the net fees through `_quoteConservativeLendValue` and subtracts that value from `repayAmount` before calculating `liquidityToRemove`.",
+        "The function removes less liquidity than would otherwise be required, while the operator-supplied swaps do not convert the fee balance into the lend token.",
+        "The vault is repaid only from the converted proceeds, and the untouched fee balance is swept to the position owner. If the configured tolerance accepts the remaining ratio, execution succeeds with the debt higher than the fee-adjusted plan assumed."
+      ],
+      "lens": "accounting#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoLend shares become inaccessible when the lent NFT is transferred into a vault",
+      "severity": "medium",
+      "location": "AutoLend.sol:forceExit (lines 368-418) and AutoLend.sol:_requireNonVaultPosition (lines 435-440)",
+      "description": "AutoLend records lending state by `tokenId`, but provides no transfer hook or migration path when the NFT changes custody. `withdraw` rejects any vault-owned NFT through `_requireNonVaultPosition`, while `forceExit` requires `IERC721(positionManager).ownerOf(tokenId) == msg.sender`. After a previously lent NFT is transferred to a vault, the original owner can no longer call `forceExit`, and the normal withdrawal path is also blocked. Unless the vault independently exposes a way to call `forceExit` or returns the NFT, the recorded shares remain held by the automator and cannot be redeemed.",
+      "impact": "A user can permanently or indefinitely lose access to the ERC4626 shares associated with an AutoLend position by depositing the NFT as vault collateral. This breaks the invariant that every active lend state has an owner-reachable exit path and can lock both the principal and yield behind a vault custody transition.",
+      "exploit_steps": [
+        "A user configures and deposits a non-vault-owned position through `AutoLend.deposit`, creating `lendStates[tokenId]` and custodied vault shares.",
+        "The user transfers the position NFT to a registered vault, for example as collateral for a loan.",
+        "An operator attempts `withdraw`; `_requireNonVaultPosition` sees that the current NFT owner is a registered vault and reverts.",
+        "The original user attempts `forceExit`; `ownerOf(tokenId)` now returns the vault address, so the `posOwner != msg.sender` check reverts.",
+        "The shares remain recorded in `lendStates` and held by the automator, with no state transition or callable redemption path available to the original owner while the vault retains the NFT."
+      ],
+      "lens": "accounting#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Exact-input swap delta signs are inverted",
+      "severity": "medium",
+      "location": "AuctionArbExecutor.sol:_amountsForExactInput (lines 138-147)",
+      "description": "Uniswap v4 returns a positive delta for the exact-input currency owed by the caller and a negative delta for the output currency received by the caller. The helper requires the opposite shape: for zeroForOne it reverts when delta0 is nonnegative or delta1 is nonpositive, and for oneForZero it reverts when delta1 is nonnegative or delta0 is nonpositive.",
+      "impact": "Every normal exact-input route reverts at _amountsForExactInput, so the executor cannot complete arbitrage routes or settle the intended profit. An admitted auction or lease executor becomes unusable.",
+      "exploit_steps": [
+        "Deploy or admit AuctionArbExecutor and configure a valid ERC20 Uniswap v4 pool route.",
+        "Have the owner call executeV4Route with a nonzero exact-input hop.",
+        "PoolManager.swap returns a positive input delta and a negative output delta for the hop.",
+        "The helper reverts on the sign checks at lines 141 or 145, preventing the route from completing."
+      ],
+      "lens": "accounting#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Lent shares become inaccessible after transferring the NFT to a vault",
+      "severity": "medium",
+      "location": "AutoLend.sol:withdraw and forceExit (lines 248, 368-378)",
+      "description": "withdraw requires _requireNonVaultPosition, which rejects any token whose current NFT owner is a registered vault. forceExit authorizes only msg.sender == IERC721(positionManager).ownerOf(tokenId), so after the NFT is transferred to a vault, the former owner cannot call forceExit either. The lend state and vault shares remain attached to the token, but there is no recovery path in AutoLend for an owner who deposits the NFT into a vault that does not provide a forwarding method to call forceExit.",
+      "impact": "The position's ERC4626 shares can be permanently locked in AutoLend. The user loses access to both redeemable assets and residual shares unless the receiving vault independently calls AutoLend.forceExit.",
+      "exploit_steps": [
+        "Configure and deposit a non-vault-owned position through AutoLend.deposit, creating lendStates[tokenId] and custodiedShares for the vault.",
+        "Transfer the position NFT to a registered vault, for example by depositing it as collateral.",
+        "Attempt to withdraw through the operator path; _requireNonVaultPosition reverts because the current owner is the vault.",
+        "Attempt to call forceExit as the underlying NFT owner; ownerOf(tokenId) is the vault, so the equality check at line 376 reverts.",
+        "If the receiving vault has no method that invokes AutoLend.forceExit itself, the recorded shares remain inaccessible."
+      ],
+      "lens": "accounting#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Full AutoLend withdrawal can leave stale active configuration",
+      "severity": "medium",
+      "location": "AutoLend.sol:withdraw (lines 328-343)",
+      "description": "When all shares are redeemed, the function deletes lendStates[tokenId] and decrements vaultPositionCount, but it only deletes positionConfigs[tokenId] inside the newTokenId > 0 branch. If AutoLendLib.planOneSidedReentry returns addToExisting=true, newTokenId remains zero and the original configuration is never cleared.",
+      "impact": "A position that has fully exited lending remains marked with an active AutoLend configuration despite having no lend state. An authorized operator can later call deposit again without a fresh owner configuration. If the NFT is subsequently transferred to another owner who has granted the automator approval, the stale configuration can cause that owner's position to be automatically removed and lent under the previous owner's settings.",
+      "exploit_steps": [
+        "The position owner configures AutoLend and deposits the out-of-range position.",
+        "When the withdrawal trigger is reached, call withdraw for the full remaining share balance.",
+        "Use a range and current tick for which planOneSidedReentry returns addToExisting=true, so newTokenId is zero.",
+        "Observe that lendStates[tokenId] is deleted at line 331 but positionConfigs[tokenId] is not deleted because lines 337-343 are skipped.",
+        "After the position later becomes eligible for deposit again, an authorized operator calls deposit and AutoLend accepts the stale configuration without the owner reconfiguring the strategy."
+      ],
+      "lens": "accounting#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoExit permanently blocks debt-backed native-ETH positions",
+      "severity": "medium",
+      "location": "AutoExit.sol:175-190",
+      "description": "For a vault-owned position, the vault asset is wrapped as `state.lendToken` and debt settlement is only attempted when that currency equals one of the pool currencies. A native-ETH pool uses `Currency.wrap(address(0))`, while the vault normally uses WETH, so the currencies do not compare equal. When debt is nonzero, the function reverts with `InvalidConfig()` before `_settleVaultDebt` can repay the loan, even though the position contains the economically equivalent native ETH.",
+      "impact": "A vault-owned position containing native ETH and having outstanding WETH-denominated debt cannot be auto-exited at its trigger tick. The position remains locked in the exit lifecycle until the debt is repaid through another path, and the intended automated liquidation/repayment path is unavailable.",
+      "exploit_steps": [
+        "Create or use a registered vault whose `asset()` is WETH.",
+        "Place a position in a pool whose currency is native ETH and give the vault-owned position a nonzero loan balance.",
+        "Configure AutoExit and move the pool tick to an exit trigger.",
+        "Have an authorized operator call `executeWithVault`.",
+        "The code compares `Currency.wrap(WETH)` with `Currency.wrap(address(0))`, finds neither pool currency equal to the lend token, observes nonzero debt, and reverts at `AutoExit.sol:186`."
+      ],
+      "lens": "lifecycle#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoLend shares become permanently inaccessible when the emptied NFT is burned",
+      "severity": "medium",
+      "location": "AutoLend.sol:368-377 and AutoLend.sol:234-249",
+      "description": "After `deposit`, AutoLend removes all liquidity and records the vault shares in `lendStates[tokenId]`, but the shares remain coupled to the PositionManager NFT. Both recovery paths require a successful `ownerOf(tokenId)`: `withdraw` calls `_requireNonVaultPosition`, and `forceExit` calls `ownerOf` before checking the caller. Once the owner burns the now-empty position NFT, `lendStates[tokenId]` and `custodiedShares[state.vault]` remain populated, but every available exit path reverts because `ownerOf(tokenId)` no longer exists.",
+      "impact": "The vault shares attributable to the position are permanently stranded in the AutoLend contract. The custody counter also remains inflated, so the stranded shares cannot be swept as excess balance.",
+      "exploit_steps": [
+        "Configure a non-vault-owned position for AutoLend and wait until its deposit trigger is reached.",
+        "Call `deposit`; AutoLend removes all liquidity, deposits the idle token into the ERC4626 vault, and stores the resulting shares in `lendStates[tokenId]`.",
+        "Using the now-empty PositionManager NFT, call the PositionManager's normal burn operation.",
+        "Call `withdraw(tokenId)` as an operator; `_requireNonVaultPosition` calls `ownerOf(tokenId)` and reverts because the NFT was burned.",
+        "Call `forceExit(tokenId)` as the former owner; its `ownerOf(tokenId)` call also reverts, leaving the vault shares and custody accounting permanently stranded."
+      ],
+      "lens": "lifecycle#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoLend state is not compatible with transferring a lent NFT into vault custody",
+      "severity": "medium",
+      "location": "AutoLend.sol:248-249 and AutoLend.sol:368-377",
+      "description": "AutoLend permits an NFT to be transferred after shares have been deposited, but it does not migrate or otherwise make the lend state executable for vault-owned NFTs. After transfer to a registered vault, `withdraw` rejects the token through `_requireNonVaultPosition`, while `forceExit` requires `msg.sender` to equal the current NFT owner, which is now the vault. The underlying owner therefore cannot invoke either recovery path. The ordinary vault transform path cannot be used for `withdraw` because the same non-vault check rejects it.",
+      "impact": "Transferring a lent position into a vault as collateral can make the underlying owner's vault shares inaccessible through AutoLend. Unless the particular vault implements an additional, non-standard forwarding/recovery mechanism, the position's redemption lifecycle is broken and the shares can remain locked.",
+      "exploit_steps": [
+        "Deposit an out-of-range non-vault position through AutoLend so that `lendStates[tokenId]` contains vault shares.",
+        "Transfer the PositionManager NFT to a registered vault.",
+        "Have an authorized operator call `withdraw(tokenId)`; `_requireNonVaultPosition` sees that the current NFT owner is a registered vault and reverts.",
+        "Have the underlying owner call `forceExit(tokenId)`; `ownerOf(tokenId)` returns the vault address, so the `posOwner != msg.sender` check reverts.",
+        "The lend state and `custodiedShares` entry remain active, but the underlying owner has no AutoLend lifecycle path that can redeem them."
+      ],
+      "lens": "lifecycle#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoRange sizes replacement liquidity using a pre-swap price",
+      "severity": "medium",
+      "location": "AutoRange.sol:142-145, AutoRange.sol:179-213, and AutoRange.sol:300-301",
+      "description": "AutoRange snapshots `state.sqrtPriceX96` before collecting liquidity and before the optional rebalance swap, then passes that snapshot to `_calculateLiquidity` for the replacement mint. The actual `MINT_POSITION` action executes after the swap at the pool's current price. If the rebalance route moves the pool price, the liquidity amount calculated from the stale price can require more of one token than the post-swap balances contain, causing the replacement mint to revert.",
+      "impact": "Range replacement can be denied whenever the rebalance swap materially moves the pool price in the same transaction. The transaction rolls back, so the old position remains intact, but the lifecycle cannot progress through the supplied execution path and automation may repeatedly fail until a compatible price or route is used.",
+      "exploit_steps": [
+        "Configure an AutoRange position that is ready for replacement.",
+        "Submit execution parameters with a nonzero `amountIn` and swap data that trades through the same pool whose price was read at `AutoRange.sol:145`.",
+        "The swap changes the pool price after `state.sqrtPriceX96` has been captured.",
+        "The contract computes replacement liquidity at the old price in `_mintNewPosition`.",
+        "The PositionManager mints at the new price and attempts to pull the amounts required for that stale liquidity value; if one required amount exceeds the available post-swap balance, the mint reverts and the range replacement cannot complete."
+      ],
+      "lens": "lifecycle#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoLend shares become inaccessible when the position NFT is transferred to a vault",
+      "severity": "medium",
+      "location": "AutoLend.sol:229-249, 368-378, 435-439",
+      "description": "AutoLend records lend state by tokenId but has no NFT-transfer lifecycle hook. After a position is deposited, `withdraw` requires `_requireNonVaultPosition`, which reverts whenever the current NFT owner is a registered vault. The only emergency path, `forceExit`, requires `msg.sender` to equal the current NFT owner (`posOwner`), so the underlying owner can no longer call it after transferring the NFT to a vault. Any vault that does not explicitly call `forceExit` or return the NFT leaves the recorded shares inaccessible; if the vault calls `forceExit`, proceeds are sent to the vault rather than the underlying owner and AutoLend performs no vault-debt accounting.",
+      "impact": "An active lend position can be permanently or indefinitely locked when its NFT is deposited into a registered vault as collateral. The underlying owner cannot withdraw or force-exit the vault shares while the vault holds the NFT, breaking the lifecycle guarantee that lent funds remain recoverable through the owner emergency path.",
+      "exploit_steps": [
+        "Configure an ERC4626 lend vault and configure an out-of-range, non-vault-owned position for AutoLend.",
+        "Have an authorized operator call `deposit`, creating `lendStates[tokenId]` and depositing the idle token into the ERC4626 vault.",
+        "Transfer the now-zero-liquidity position NFT to a registered vault, for example as collateral for a loan.",
+        "Have an operator call `withdraw`; `_requireNonVaultPosition` observes that the current NFT owner is the registered vault and reverts.",
+        "Have the underlying NFT owner call `forceExit`; the `posOwner == msg.sender` check reverts because `posOwner` is the vault.",
+        "If the vault does not return the NFT or invoke `forceExit` itself, the shares remain custodied by AutoLend indefinitely; if it invokes `forceExit`, the redeemed assets and residual shares are transferred to the vault rather than the underlying owner."
+      ],
+      "lens": "lifecycle#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoCollect executes positions without an owner configuration",
+      "severity": "medium",
+      "location": "AutoCollect.sol:106-117",
+      "description": "execute() validates only that msg.sender is an authorized operator or an authorized vault callback, then loads positionConfigs[tokenId] and proceeds. It never verifies that the position was configured by its owner. Because PositionConfig has no active flag, an unconfigured position receives the zero-value configuration and remains executable. This bypasses the documented requirement that positions be approved and configured before automation, and also means an owner cannot disable automation by resetting the configuration to zero values.",
+      "impact": "An authorized operator can force collection, harvesting, compounding, liquidity mutation, and operator-supplied hook execution on any directly owned position for which the automator has approval, even when the owner never opted that position into AutoCollect or intended to disable it. In AUTO_COLLECT mode, the operator can force accrued fees back into liquidity; in harvest modes, the operator can choose the destination mode and swap parameters.",
+      "exploit_steps": [
+        "A position owner approves AutoCollect for a position NFT but does not call configToken for that tokenId, or resets the configuration fields to zero intending to disable automation.",
+        "The authorized operator calls execute() for that tokenId with mode AUTO_COLLECT or a harvest mode, rewardX64 set to zero, and otherwise valid parameters.",
+        "_validateExecuteCaller() succeeds because the caller is an enabled operator and the NFT is not held by a registered vault.",
+        "execute() reads the zero-value positionConfigs[tokenId] without rejecting it, collects the position fees, and performs the operator-selected collection or compounding operation."
+      ],
+      "lens": "access_control#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoLend forceExit becomes inaccessible after the lent NFT enters a vault",
+      "severity": "medium",
+      "location": "AutoLend.sol:368-417",
+      "description": "forceExit() identifies the beneficiary solely with IERC721(positionManager).ownerOf(tokenId) and requires msg.sender to equal that address at lines 374-377. If a position is lent first and the NFT is subsequently transferred into a vault as collateral, the vault becomes the NFT owner, while the underlying position owner remains unable to call forceExit. withdraw() cannot recover the shares either because _requireNonVaultPosition() rejects vault-owned NFTs at lines 248 and 435-440. There is no vault transform/callback path for forceExit, and if the vault calls forceExit itself, redeemed proceeds and residual shares are sent to the vault address rather than resolved through IVault.ownerOf().",
+      "impact": "The underlying owner can permanently lose access to the ERC4626 shares associated with an already-lent position while the NFT is held by a vault, particularly while collateral custody prevents the NFT from being returned. A vault invocation can also direct the redeemed assets to the vault rather than the underlying position owner.",
+      "exploit_steps": [
+        "A user configures an eligible non-vault position and an authorized operator calls deposit(), creating lendStates[tokenId] and depositing the idle token into the ERC4626 vault.",
+        "The user subsequently transfers or deposits the position NFT into a vault as collateral, so ownerOf(tokenId) becomes the vault address while lendStates[tokenId].shares remains nonzero.",
+        "The underlying user calls forceExit(tokenId) to recover the lent assets; line 376 reverts because msg.sender is the underlying owner and posOwner is the vault.",
+        "The user attempts withdraw(tokenId); it also reverts because _requireNonVaultPosition() rejects the vault-held NFT.",
+        "If the vault instead calls forceExit(), the function resolves posOwner as the vault and sends the redeemed balance and residual shares to that vault, with no IVault(ownerOf(tokenId)) resolution for the underlying beneficiary."
+      ],
+      "lens": "access_control#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoRange calculates mint liquidity using a stale pool price",
+      "severity": "medium",
+      "location": "AutoRange.sol:142-163, 200-213, 287-317",
+      "description": "The execution snapshots `state.sqrtPriceX96` before the operator-controlled rebalance swap, then passes that stale price to `_calculateLiquidity` when minting the replacement position. The swap can move the pool price before the mint executes, so the liquidity amount is calculated using different price state from the actual mint. If the price moves such that the actual token requirement for the calculated liquidity exceeds the available balances, the mint reverts; if it moves in the opposite direction, less liquidity than intended is minted and excess assets are merely swept to the owner. The source explicitly passes the pre-swap value at `state.sqrtPriceX96` to `_mintNewPosition`.",
+      "impact": "An authorized operator can select a rebalance route that moves the pool price and cause range migration to revert consistently, denying automation. More generally, successful migrations can mint materially less liquidity than the amount calculation intended after a price-moving swap, breaking the strategy's liquidity-replacement invariant.",
+      "exploit_steps": [
+        "Configure an AutoRange position and choose an execution route whose swap changes the price of the same pool, or otherwise changes the price used by the position manager before the replacement mint.",
+        "Call `execute` so `_executeRangeChange` snapshots `state.sqrtPriceX96` at line 145 and then performs the price-moving swap at lines 180-197.",
+        "The contract calculates mint liquidity with the old `sqrtPriceX96` at line 301, while `modifyLiquidities` mints at the new pool price.",
+        "If the newly required token amount exceeds the balances supplied to the mint, the replacement transaction reverts; otherwise the minted liquidity is based on stale pricing and can be lower than intended."
+      ],
+      "lens": "math_precision#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoLend funds become inaccessible when a lent position NFT is transferred to a registered vault",
+      "severity": "medium",
+      "location": "AutoLend.sol:248-249, 368-378",
+      "description": "AutoLend records vault shares against a token ID while the NFT is directly owned, but it does not prevent the NFT from subsequently being transferred. Once the NFT is transferred to a registered vault, `withdraw` calls `_requireNonVaultPosition` and reverts. `forceExit` also requires `msg.sender` to equal the current NFT owner; after the transfer, that owner is the vault rather than the former position owner. Unless the receiving vault independently exposes a way to call `forceExit`, neither the user nor an operator can redeem the recorded shares.",
+      "impact": "Vault shares and accrued assets attributable to the position can remain permanently locked in AutoLend after the NFT is deposited into a registered vault as collateral or otherwise transferred to it.",
+      "exploit_steps": [
+        "As the direct owner of a configured position, call `deposit` and let AutoLend record `lendStates[tokenId].shares` and `lendStates[tokenId].vault`.",
+        "Transfer the position NFT to a registered vault contract.",
+        "An operator calls `withdraw`; `_requireNonVaultPosition` at lines 248-249 detects the vault owner and reverts.",
+        "The former NFT owner calls `forceExit`; line 375-377 compares the caller with the current NFT owner, which is now the vault, and reverts.",
+        "The shares remain custodied by AutoLend with no callable recovery path for the former owner."
+      ],
+      "lens": "math_precision#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoLend shares become inaccessible when the NFT is later deposited into a vault",
+      "severity": "high",
+      "location": "AutoLend.sol:248 and AutoLend.sol:368-377",
+      "description": "AutoLend creates lending state only for non-vault-owned positions, but does not prevent the NFT from subsequently being transferred to a vault. Once that happens, `withdraw` always reverts through `_requireNonVaultPosition`, while `forceExit` authorizes only `IERC721(positionManager).ownerOf(tokenId)` and therefore requires the vault itself to call it. The original position owner can no longer withdraw or force-exit the recorded ERC4626 shares. If the vault does not expose a path to call AutoLend's `forceExit`, or if the NFT is liquidated or burned, the shares remain recorded against an unusable token ID.",
+      "impact": "The lent assets can be permanently stranded, particularly when the NFT is used as vault collateral and is later liquidated or burned. The AutoLend accounting state and custodied shares remain outstanding without any caller able to redeem them through this contract.",
+      "exploit_steps": [
+        "The position owner configures AutoLend and an authorized operator calls `deposit`, creating `lendStates[tokenId]` and depositing the idle token into the ERC4626 vault.",
+        "The owner transfers or deposits the position NFT into a registered vault as collateral.",
+        "An operator calls `withdraw`; `_requireNonVaultPosition` sees the vault as the NFT owner and reverts.",
+        "The original owner calls `forceExit`; `ownerOf(tokenId)` is the vault, so the owner check at `AutoLend.sol:374-377` reverts.",
+        "If the vault does not call `forceExit` and the NFT is subsequently liquidated or burned, `ownerOf` can no longer resolve an authorized caller and the recorded vault shares cannot be recovered through AutoLend."
+      ],
+      "lens": "math_precision#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Native ETH and WETH are treated as different lend currencies during vault exit",
+      "severity": "medium",
+      "location": "AutoExit.sol:175-190",
+      "description": "For a vault-owned position, `state.lendToken` is set to `Currency.wrap(vault.asset())`, while a native ETH pool currency is represented by `Currency.wrap(address(0))`. The membership check at lines 183-189 compares these representations directly and does not normalize WETH to native ETH. Consequently, a vault whose asset is WETH is considered unrelated to a pool containing native ETH, even though `Transformer` and the other automation paths explicitly support wrapping and unwrapping this pair.",
+      "impact": "AutoExit reverts for native-ETH pool positions backed by a WETH vault whenever debt is outstanding. The position cannot be automatically exited or have its debt repaid through AutoExit, potentially blocking a required stop-loss or liquidation path until the position is manually handled.",
+      "exploit_steps": [
+        "Create or configure a vault-owned liquidity position in a pool whose currency is native ETH (`address(0)`).",
+        "Use a vault whose `asset()` is WETH and create outstanding debt for the position.",
+        "Configure and trigger AutoExit at a valid tick boundary.",
+        "At `AutoExit.sol:179`, `state.lendToken` becomes WETH; at lines 183-184 it is not equal to either pool currency because the pool uses the native-ETH sentinel.",
+        "The call reverts with `InvalidConfig` at line 187 before debt settlement or exit finalization can complete."
+      ],
+      "lens": "math_precision#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoRange calculates replacement liquidity using a stale pool price",
+      "severity": "medium",
+      "location": "AutoRange.sol:142-145 and AutoRange.sol:287-315",
+      "description": "AutoRange snapshots `sqrtPriceX96` before collecting and rebalancing. It then executes an arbitrary router swap at lines 180-197, which can use the same pool and move its price, but `_mintNewPosition` calculates liquidity with the old `sqrtPriceX96` at line 301. The actual mint at line 315 executes against the new pool price. Thus the requested liquidity is not derived from the price at which the replacement position is funded.",
+      "impact": "A valid range migration can revert when the stale-price calculation requests more token amounts than are available at the actual price, causing a recoverable denial of service. In the opposite direction, the contract can calculate too little liquidity, leaving funds outside the replacement position and violating the expectation that the removed liquidity is re-entered using the available balances.",
+      "exploit_steps": [
+        "Configure an AutoRange position whose current tick satisfies the ready condition.",
+        "Supply an execution with `amountIn > 0` and a valid swap route that trades through the original pool, or use a pool hook that changes the pool price during the liquidity-removal callbacks.",
+        "The function snapshots the old `sqrtPriceX96` at `AutoRange.sol:145`.",
+        "The swap changes the pool price before `_mintNewPosition` is called.",
+        "The replacement liquidity is calculated from the old price at line 301, while the PositionManager funds the mint at the new price at line 315.",
+        "If the stale calculation overestimates required amounts, the mint reverts; if it underestimates them, the replacement position receives less liquidity than the balances support and the residual is swept instead of being reinvested."
+      ],
+      "lens": "math_precision#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoLend deposits are vulnerable to ERC4626 share-price inflation",
+      "severity": "high",
+      "location": "AutoLend.sol:203-217",
+      "description": "AutoLend deposits the full idle amount through `lendVault.deposit(idleAmount, address(this))` without supplying or checking a minimum share amount. It only requires `shares != 0`, while recording the nominal `idleAmount` as principal. A permissionless donation to an ERC4626 vault can inflate the asset-per-share ratio and make the position receive a materially undervalued but nonzero number of shares.",
+      "impact": "For an ERC4626 vault without virtual-share or donation-inflation protection, an attacker can make a user's AutoLend deposit lose a substantial portion of its assets. The attacker owns the pre-existing shares, then redeems them after the victim's deposit and captures part of the victim's deposited liquidity.",
+      "exploit_steps": [
+        "Ensure the owner has configured an ERC4626 vault for the position's idle token and that the vault is vulnerable to donation-based share-price inflation.",
+        "Before the operator calls `deposit`, deposit 1 asset into the vault to obtain 1 share.",
+        "Donate `k` additional assets directly to the vault, without receiving shares, where the victim's idle amount is approximately `2*k + 1`.",
+        "Have the operator execute `AutoLend.deposit`; the vault can mint only 1 share for the victim, and the contract accepts it because the returned share amount is nonzero.",
+        "Redeem the attacker's original share. With `k = 1000`, for example, the attacker can redeem approximately half of the combined donated assets and victim deposit, recovering more than the attacker's seed and donation while the victim's recorded principal is `2001` but the share is worth only about `1501` assets."
+      ],
+      "lens": "external_calls#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Rebasing ERC4626 shares can permanently lock AutoLend positions",
+      "severity": "high",
+      "location": "AutoLend.sol:382-418 and AutoLend.sol:262-335",
+      "description": "AutoLend stores a fixed raw share count in `lendStates[tokenId].shares` and `custodiedShares[vault]`. If the ERC4626 share token rebases downward, the contract's actual share balance can become lower than the recorded share count. `forceExit` computes `residualShares = state.shares - sharesToRedeem`, redeems the currently available shares, and then unconditionally transfers the residual recorded shares at line 417. After a downward rebase, that transfer exceeds the contract's balance and reverts. The partial `withdraw` path similarly records a residual share amount after redeeming the available balance, after which future withdrawals can no longer redeem or transfer the missing shares.",
+      "impact": "A negative rebase or other elastic-share balance decrease can make the user's AutoLend shares permanently inaccessible. `forceExit` cannot complete because the residual transfer reverts, while subsequent withdrawals either see no redeemable shares or retain an unbacked residual state.",
+      "exploit_steps": [
+        "Configure an ERC4626 vault whose share token is rebasing or otherwise capable of reducing holder balances independently of transfers.",
+        "Execute `AutoLend.deposit` for a position so that `lendStates[tokenId].shares` records `S` shares.",
+        "Trigger a negative rebase that reduces the automator's actual vault-share balance below `S`.",
+        "Call `forceExit(tokenId)`: `maxRedeem` returns at most the reduced balance, `residualShares` remains positive, and the final `safeTransfer` of the recorded residual shares reverts because the contract does not own that many shares.",
+        "Alternatively, call `withdraw(tokenId)` to redeem the currently available shares. The contract records `state.shares - sharesToRedeem` as a residual even if the actual balance is zero, causing all later withdrawal and force-exit attempts to fail."
+      ],
+      "lens": "external_calls#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoExit cannot repay WETH debt for native-currency pools",
+      "severity": "medium",
+      "location": "AutoExit.sol:177-190",
+      "description": "For vault-owned positions, the code sets `state.lendToken = Currency.wrap(vault.asset())` and requires the vault asset address to equal one of the pool currencies whenever debt exists. A native pool currency is represented by `Currency.wrap(address(0))`, while a vault holding the wrapped equivalent reports WETH. Consequently, a WETH-backed vault position in a pool containing native ETH is rejected even though the position's native ETH proceeds could be wrapped and used to repay the WETH debt. The function reverts with `InvalidConfig()` before debt settlement or exit finalization.",
+      "impact": "Triggered native-currency vault positions with outstanding WETH debt cannot be automatically exited through AutoExit. The position remains locked in its triggered state and the vault debt cannot be repaid through this path, potentially causing liquidation or denial of the intended stop-loss/exit operation.",
+      "exploit_steps": [
+        "Register a vault whose `asset()` is WETH and place a position with outstanding debt in a pool whose currency is native ETH (`address(0)`).",
+        "Configure AutoExit for the vault-owned position and wait until the configured trigger tick is reached.",
+        "Have an authorized operator call `executeWithVault`.",
+        "The transformed execution compares `Currency.wrap(WETH)` against the native currency and the other pool token; both comparisons fail while debt is nonzero.",
+        "The call reverts at `AutoExit.sol:183-187`, so no debt repayment or exit can be completed."
+      ],
+      "lens": "external_calls#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Rebasing ERC4626 share tokens can strand AutoLend positions",
+      "severity": "medium",
+      "location": "AutoLend.sol:216-220 and 382-417",
+      "description": "AutoLend records the nominal share amount returned by `deposit` in `lendStates[tokenId].shares` and `custodiedShares`, but never reconciles it with the automator's actual share-token balance. During `forceExit`, it computes `sharesToRedeem` from `maxRedeem`, calculates `residualShares` as `state.shares - sharesToRedeem`, redeems only `sharesToRedeem`, and then transfers the nominal `residualShares` amount. If the ERC4626 share token rebases downward or is slashed, `maxRedeem` can reflect fewer shares than the recorded amount and the final transfer can exceed the automator's actual balance, causing the whole force exit to revert. If shares rebase upward, the code caps redemption at the recorded amount and leaves the excess shares permanently in the automator.",
+      "impact": "A non-standard or rebasing ERC4626 vault can permanently lock the position's vault shares or prevent the owner's recovery path from succeeding. Positive rebases strand excess value in the automator, while negative rebases make `forceExit` revert when it attempts to transfer unbacked residual shares.",
+      "exploit_steps": [
+        "Configure an ERC4626 vault whose share token can change holder balances through a rebase or slash, and deposit a position's idle token through `AutoLend.deposit`.",
+        "Allow the vault share balance held by the automator to decrease below the nominal `lendStates[tokenId].shares` amount, or increase above it, without changing the recorded state.",
+        "For a downward rebase, call `forceExit`; `_redeemableShares` returns the reduced actual balance, but `residualShares` is computed from the larger recorded balance.",
+        "After redemption, `SafeERC20.safeTransfer` attempts to transfer the nominal residual amount even though the automator no longer owns that many shares, causing the transaction to revert and leaving the state locked.",
+        "For an upward rebase, `forceExit` redeems only the recorded shares because of the cap in `_redeemableShares`; the excess shares remain in the automator and are not sent to the position owner."
+      ],
+      "lens": "external_calls#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Protocol fee recipient can redirect fees to the automator or brick native executions",
+      "severity": "medium",
+      "location": "Automator.sol:67-72, Automator.sol:105-126, Automator.sol:146-155",
+      "description": "setProtocolFeeRecipient only rejects the zero address and permits the recipient to equal address(this) or any non-payable contract. If the recipient is the automator itself, an ERC20 self-transfer in _sendProtocolFee leaves the fee in the automator, after which _sendRemainingBalances or _sendSweepableBalances transfers that reserved fee to the position owner. For native currency, the self-call (or a call to any non-payable recipient) fails because the automator has no payable receive/fallback, causing the entire automation transaction to revert.",
+      "impact": "The protocol can silently lose all protocol fees for ERC20 executions to position owners, or all native-currency executions with nonzero fees can be denied until the owner changes the recipient.",
+      "exploit_steps": [
+        "The Automator owner calls setProtocolFeeRecipient(address(automator)) or sets it to a contract without a payable receive function.",
+        "An operator executes an automation that calculates a nonzero protocol fee.",
+        "For an ERC20 pair, _sendProtocolFees performs a token self-transfer and the subsequent remaining-balance sweep sends the reserved fee to the position owner.",
+        "For a native-currency pair, _transferToken calls the non-payable recipient with value and reverts, so the automation cannot complete."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoLend accepts tick zones that overflow execution arithmetic",
+      "severity": "medium",
+      "location": "AutoLend.sol:574-600, AutoLend.sol:472-480, AutoLend.sol:484-500",
+      "description": "configToken validates that the four tick-zone values are nonnegative but does not constrain them relative to the position ticks. Execution performs checked int24 arithmetic in currentTick >= tickUpper + config.upperTickZone, currentTick < tickLower - config.lowerTickZone, and the corresponding withdrawal checks. A valid int24 zone can therefore overflow or underflow for an otherwise valid position. For example, a position with tickUpper = 100 and upperTickZone = type(int24).max causes tickUpper + upperTickZone to revert on every deposit attempt.",
+      "impact": "A position owner can store a configuration that makes AutoLend deposit or withdrawal revert deterministically, producing a recoverable but potentially indefinite denial of the strategy until the configuration is replaced.",
+      "exploit_steps": [
+        "The position owner calls configToken with isActive = true and a zone such as upperTickZone = type(int24).max; the setter accepts it because it is nonnegative.",
+        "An authorized operator calls deposit for a position whose tickUpper is positive and whose current tick causes _validateDepositTrigger to evaluate tickUpper + upperTickZone.",
+        "The checked int24 addition overflows and the transaction reverts before the strategy can deposit.",
+        "The same issue can be triggered on withdrawal with lowerTickZoneWithdraw or upperTickZoneWithdraw values that make tickLower - zone or tickUpper + zone overflow."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoLend shares become inaccessible when the lent NFT is transferred into a vault",
+      "severity": "high",
+      "location": "AutoLend.sol:248-249, AutoLend.sol:435-440, AutoLend.sol:368-418",
+      "description": "AutoLend only checks that an NFT is non-vault-owned at deposit time, but it does not prevent the NFT from later being transferred to a registered vault. Once that happens, withdraw always reverts in _requireNonVaultPosition. forceExit requires msg.sender to equal IERC721.ownerOf(tokenId), so the underlying NFT owner cannot invoke it after the vault becomes the NFT owner. There is no alternative AutoLend recovery function accepting the underlying owner or operating through vault.transform.",
+      "impact": "If a lent NFT is subsequently deposited as vault collateral and the vault does not expose a method to call AutoLend.forceExit, the lent shares remain recorded in AutoLend and cannot be redeemed. If the vault prevents NFT withdrawal while debt is outstanding, the shares can be permanently stranded.",
+      "exploit_steps": [
+        "An EOA configures and deposits a non-vault-owned position into AutoLend, creating lendStates[tokenId].shares.",
+        "The EOA transfers the NFT to a registered vault as collateral while the lend state remains active.",
+        "An operator attempts withdraw; _requireNonVaultPosition sees the registered vault as the NFT owner and reverts.",
+        "The EOA attempts forceExit; ownerOf(tokenId) is the vault, so the msg.sender check reverts.",
+        "If the vault cannot be made to call forceExit and cannot release the NFT, the shares remain inaccessible because neither execution path can clear the lend state."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AuctionArbExecutor accepts a zero pool manager and is permanently unusable",
+      "severity": "medium",
+      "location": "AuctionArbExecutor.sol:58-60",
+      "description": "The constructor assigns _poolManager to the immutable poolManager without checking that it is nonzero or that it contains contract code. executeV4Route unconditionally calls poolManager.unlock and ABI-decodes its return value. A zero or non-contract address cannot provide the unlock result, and there is no setter or recovery path because the dependency is immutable.",
+      "impact": "A deployment with an invalid pool manager is permanently unable to execute any route, with no way to repair the deployed executor or recover its admitted role.",
+      "exploit_steps": [
+        "Deploy AuctionArbExecutor with address(0) or an EOA as _poolManager.",
+        "The owner calls executeV4Route with any otherwise valid route.",
+        "The external unlock call produces no valid ABI-encoded uint256 return value, so the call or decode reverts.",
+        "Because poolManager is immutable, every future route execution remains unusable."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Non-payable protocol fee recipients can brick native-currency automation and recovery",
+      "severity": "medium",
+      "location": "Automator.sol:67-72, Automator.sol:146-152",
+      "description": "setProtocolFeeRecipient only rejects the zero address and accepts contracts that cannot receive native currency. When a native-currency fee is due, _transferToken sends it using to.call{value: amount}(\"\") and reverts if the call fails. Therefore, configuring a non-payable or reverting contract as the fee recipient causes any automation path with a positive native protocol fee to revert. This also affects AutoLend.forceExit, which computes a fee from vault yield and attempts to send it before returning the redeemed funds.",
+      "impact": "A privileged misconfiguration, compromised owner, or accidental recipient change can deny native-currency collection, exits, and AutoLend fund recovery while the invalid recipient remains configured. The issue is recoverable only if the owner can successfully set a different recipient.",
+      "exploit_steps": [
+        "Deploy or identify a contract whose fallback/receive function reverts when sent native currency.",
+        "The Automator owner calls setProtocolFeeRecipient(revertingContract), which succeeds because the address is nonzero.",
+        "Create or use a native-ETH position for which an automation execution produces a positive protocol fee, or an AutoLend position with positive vault yield and a nonzero configured maxRewardX64.",
+        "Call the relevant automation function, including AutoLend.forceExit for the latter case.",
+        "The execution reaches _sendProtocolFee, _transferToken performs the native call to the configured recipient, the call fails, and the entire transaction reverts, preventing the operation and recovery until the recipient is changed."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoLend deposits are vulnerable to ERC4626 share-price inflation attacks",
+      "severity": "high",
+      "location": "AutoLend.sol:203-213",
+      "description": "The contract deposits the entire idle balance into the configured ERC4626 vault with `lendVault.deposit(idleAmount, address(this))` but supplies no minimum-share constraint and only checks that the returned share amount is nonzero. A permissionless vault attacker can seed shares and donate assets to inflate the vault exchange rate before the operator's deposit. The position then receives a nonzero but severely under-valued share balance, while the attacker-owned shares capture part of the victim's deposit.",
+      "impact": "A front-runner can extract a substantial portion of the idle liquidity removed from a user's position. The loss is recorded as the user's lending principal and is realized when the position is withdrawn or force-exited.",
+      "exploit_steps": [
+        "Ensure the configured ERC4626 vault is empty or otherwise susceptible to share-price inflation and that a user's configured position is ready for `deposit`.",
+        "Calculate the position's expected `idleAmount` from its liquidity and current pool state.",
+        "Front-run the operator's `AutoLend.deposit` transaction by depositing a small amount into the vault to obtain shares, then donating a calibrated amount of the vault asset directly to the vault so that the victim's deposit will mint only one or another very small nonzero number of shares.",
+        "Allow the operator's `deposit` call to remove the user's liquidity and execute `lendVault.deposit(idleAmount, address(this))`; the only protection is `shares == 0`, so the transaction succeeds when the victim receives a small nonzero share amount.",
+        "Redeem the attacker's pre-existing shares from the vault. The redemption includes a material fraction of the victim's deposited assets, leaving the user's recorded shares worth substantially less than the removed liquidity."
+      ],
+      "lens": "adversarial#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoExit cannot settle debt for native-ETH pool positions using a WETH vault",
+      "severity": "medium",
+      "location": "AutoExit.sol:175-190",
+      "description": "For vault-owned positions, the code sets `state.lendToken = Currency.wrap(vault.asset())` and requires that token to equal one of the pool currencies. A native-ETH pool represents ETH as `Currency.wrap(address(0))`, while a normal ERC4626 lending vault uses WETH as its asset, so the equality check fails even though ETH/WETH are the economically corresponding assets. The function reverts with `InvalidConfig()` whenever such a position has debt, before debt settlement or exit finalization.",
+      "impact": "A vault-owned position containing native ETH and having outstanding WETH-denominated debt cannot be automatically exited through AutoExit when its trigger is reached. The position remains open and the automation path cannot remove liquidity or repay debt, potentially causing continued exposure, liquidation, or funds being locked behind the vault's health checks.",
+      "exploit_steps": [
+        "Create a vault-owned Uniswap V4 position whose pool contains native ETH and another token.",
+        "Use a vault whose ERC4626 asset is WETH and create outstanding debt against the position.",
+        "Configure AutoExit and move the pool tick to either configured trigger boundary.",
+        "Have an authorized operator call `executeWithVault`.",
+        "The function observes `Currency.wrap(WETH) != Currency.wrap(address(0))` and reverts at `AutoExit.sol:186`; repeated executions remain blocked."
+      ],
+      "lens": "adversarial#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoLend shares become inaccessible after the NFT is transferred into a vault",
+      "severity": "medium",
+      "location": "AutoLend.sol:229-249 and AutoLend.sol:368-378",
+      "description": "AutoLend records lending state by token ID but only checks that the NFT is non-vault-owned at deposit time. Later withdrawals require `_requireNonVaultPosition`, which unconditionally reverts when the current NFT owner is a registered vault. The recovery path `forceExit` authorizes only `msg.sender == IERC721(positionManager).ownerOf(tokenId)` and does not resolve the underlying owner through `IVault.ownerOf`, so the former NFT owner cannot call it once the NFT is deposited into a vault. There is no other function that releases the recorded shares for this case.",
+      "impact": "If a user deposits an NFT with an active AutoLend state as vault collateral, the lent assets can become inaccessible: operator withdrawals revert while the NFT is vault-held, and the underlying owner cannot force-exit the lending state. Unless the vault separately transfers the NFT back or exposes a forwarding mechanism, the user's ERC4626 shares and associated proceeds remain locked.",
+      "exploit_steps": [
+        "Own a position with an active AutoLend `lendStates[tokenId]` entry.",
+        "Transfer or deposit the NFT into a registered vault as collateral.",
+        "Wait until the configured withdrawal zone is reached and have an operator call `withdraw`.",
+        "The call reaches `_requireNonVaultPosition` and reverts because the current owner is the vault.",
+        "Have the underlying owner call `forceExit`; it also reverts because `msg.sender` is not the current NFT owner (the vault), leaving the lending shares inaccessible until the vault returns the NFT."
+      ],
+      "lens": "adversarial#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "An ERC4626 exchange-rate donation can permanently grief AutoLend deposits",
+      "severity": "medium",
+      "location": "AutoLend.sol:203-214",
+      "description": "AutoLend deposits the entire idle amount into the configured ERC4626 vault without supplying a minimum-share constraint or checking `previewDeposit`. It only checks whether the vault returns zero shares after the deposit. For a compliant balance-based ERC4626 vault, an attacker can acquire a share and donate a large amount of the underlying directly to the vault, inflating the share price so that a victim deposit rounds down to zero shares. AutoLend then reverts at `shares == 0`, rolling back the position operation.",
+      "impact": "An attacker can repeatedly prevent positions from entering AutoLend by front-running each operator deposit with an exchange-rate donation. The attacker can recover much of the donation through their existing vault share, making the grief relatively inexpensive, while the affected position remains unable to use the lending strategy.",
+      "exploit_steps": [
+        "Identify a configured ERC4626 vault whose `totalAssets` reflects the underlying balance held by the vault.",
+        "Deposit a minimal amount to obtain at least one vault share.",
+        "Before an AutoLend operator deposits a victim's idle token amount, transfer enough underlying directly to the vault so that `floor(idleAmount * totalSupply / totalAssets) == 0`.",
+        "The operator calls `deposit`; the vault returns zero shares and AutoLend reverts at line 213.",
+        "Repeat the donation before subsequent deposit attempts; the attacker can later redeem their share and recover the donated assets, while the victim's deposit path remains unavailable."
+      ],
+      "lens": "adversarial#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoRange uses a stale pool price for replacement liquidity sizing",
+      "severity": "medium",
+      "location": "AutoRange.sol:145-146, 177-212 and AutoRange.sol:301",
+      "description": "The function snapshots `sqrtPriceX96` and `currentTick` before `_collectNetAmounts` and the optional router swap. Those operations are external and can change the pool price, including when the operator's rebalance route trades against the same pool. `_mintNewPosition` nevertheless calculates the replacement liquidity using the old `sqrtPriceX96`, while the actual mint consumes tokens at the current pool price.",
+      "impact": "The replacement mint can require more of one token than is available and revert, preventing range migration, or calculate an unnecessarily small liquidity amount and leave capital idle instead of replacing the original position as intended. The result depends on price movement between the snapshot and the mint.",
+      "exploit_steps": [
+        "Configure an AutoRange position and invoke `execute` with a nonzero rebalance swap amount.",
+        "Ensure the pool price changes during `_collectNetAmounts` or during `_routerSwapWithSlippageCheck`, for example by routing the swap through the position's pool.",
+        "Observe that the new mint still uses the pre-swap `state.sqrtPriceX96`.",
+        "At the new price, make the stale liquidity amount require more of one token than the automator holds, causing the migration to revert, or cause it to consume less liquidity than the available balances could support."
+      ],
+      "lens": "temporal_staleness#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoLend withdrawal re-enters using a stale price and tick",
+      "severity": "medium",
+      "location": "AutoLend.sol:254-272 and AutoLend.sol:291-321",
+      "description": "`withdraw` reads `sqrtPriceX96` and `currentTick` before calling the external ERC4626 vault's `redeem`. It then uses those cached values to choose the re-entry plan and calculate liquidity. An ERC4626 `redeem` call is arbitrary external code and can perform a pool swap or otherwise cause the relevant pool price to move before the position is re-entered.",
+      "impact": "The withdrawal can plan a one-sided re-entry for the wrong market state, calculate an invalid or excessive liquidity amount, and revert or re-enter with materially less liquidity than the redeemed assets support. This can repeatedly deny automated withdrawals while the position is eligible.",
+      "exploit_steps": [
+        "Configure AutoLend with an ERC4626 vault whose `redeem` implementation can execute a swap against the position's pool before returning.",
+        "Move the position into its withdrawal zone and call `withdraw`.",
+        "Allow the function to snapshot the pool price and tick at lines 254-255.",
+        "During `redeem`, move the pool price across the planned re-entry state or materially change it.",
+        "Observe that `AutoLendLib.planOneSidedReentry` and `_calculateLiquidity` still use the pre-redemption tick and price, causing an invalid/reverting re-entry or an incorrectly sized position."
+      ],
+      "lens": "temporal_staleness#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoLend shares become unrecoverable after the NFT leaves its original owner",
+      "severity": "medium",
+      "location": "AutoLend.sol:216-219, AutoLend.sol:248 and AutoLend.sol:368-377",
+      "description": "After `deposit`, the lend shares are held by AutoLend and keyed by `tokenId`. `withdraw` rejects any position whose current NFT owner is a registered vault through `_requireNonVaultPosition`. The recovery path `forceExit` independently requires `msg.sender` to equal the current NFT owner. If the NFT is subsequently deposited into a vault, no owner account can satisfy `forceExit`, while the normal withdrawal path is explicitly blocked. Burning the now-empty NFT is even worse because both paths call `ownerOf` and revert.",
+      "impact": "The ERC4626 shares attributed to the position can become permanently locked in AutoLend, along with any accrued value, when the NFT is later used as vault collateral or burned. The strategy has no migration or vault-assisted recovery path.",
+      "exploit_steps": [
+        "Configure an AutoLend position and execute `deposit`, leaving a nonzero `lendStates[tokenId].shares` balance.",
+        "Transfer the now-liquidity-free NFT into a registered vault as collateral, or burn the empty position NFT.",
+        "When the position is otherwise eligible, have an operator call `withdraw`; `_requireNonVaultPosition` reverts for a vault-owned NFT, and `ownerOf` reverts for a burned NFT.",
+        "Have the former position owner call `forceExit`; it reverts because the current owner is the vault, or because `ownerOf` no longer succeeds.",
+        "The shares remain recorded as custodied by AutoLend with no callable recovery path."
+      ],
+      "lens": "temporal_staleness#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoRange calculates mint liquidity from a stale pool price",
+      "severity": "medium",
+      "location": "AutoRange.sol:142-213 and AutoRange.sol:287-317",
+      "description": "AutoRange snapshots slot0 before collecting/removing liquidity and before the optional router swap. The cached `state.sqrtPriceX96` is then passed to `_calculateLiquidity`, even though `params.amountIn` can execute a swap against the same pool and materially change its price before the replacement mint. `PositionManager.modifyLiquidities` calculates the actual token requirements at the post-swap pool price, so the liquidity amount computed from the old price can exceed the available token balances and make the mint revert, or can understate liquidity and create a replacement position with a materially different amount/range than intended.",
+      "impact": "A normal rebalance route can become permanently or repeatedly unexecutable whenever its own swap moves the pool price enough, causing a denial of the range-replacement strategy. If the mint does not revert, the replacement can receive less liquidity than the available proceeds support and leave the position outside the intended post-swap allocation.",
+      "exploit_steps": [
+        "Configure an AutoRange position and wait until its range-change trigger is satisfied.",
+        "Call `execute` with `amountIn > 0` and `swapData` that swaps through the position's pool, moving its sqrt price substantially.",
+        "The contract snapshots `sqrtPriceX96` before the swap, removes liquidity, executes the swap, and then computes mint liquidity using the stale snapshot.",
+        "The PositionManager attempts to mint that liquidity at the new pool price; if the stale-price calculation overstates the required side, the mint reverts, preventing the position migration, otherwise it mints using a stale liquidity estimate."
+      ],
+      "lens": "temporal_staleness#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoLeverage validates direction against a pre-collection leverage ratio",
+      "severity": "medium",
+      "location": "AutoLeverage.sol:137-154 and AutoLeverage.sol:168-195",
+      "description": "The contract computes `currentRatio`, checks the rebalance threshold, and validates `params.leverageUp` before the external zero-liquidity `_decreaseLiquidity` call. That call collects fees and can change the vault's loan valuation. The code subsequently refreshes `currentDebt`, `fullValue`, and `collateralValue` from `vault.loanInfo`, but never recomputes the ratio or rechecks the threshold and direction against those refreshed values.",
+      "impact": "When fee collection changes the vault valuation enough to move the position into the configured tolerance band or across the target ratio, the contract can still perform the originally selected leverage-up or leverage-down operation. This can cause an unnecessary borrow, liquidity removal, repayment, and automation reward charge, or make the operation revert only after consuming the operator's execution opportunity.",
+      "exploit_steps": [
+        "Configure a vault position whose leverage ratio is just outside the rebalance threshold and select the corresponding direction.",
+        "Accrue enough position fees that collecting them changes the vault's reported collateral or full value materially.",
+        "Call `execute` so the initial ratio and direction checks pass.",
+        "The zero-liquidity decrease collects the fees, after which `vault.loanInfo` reports a ratio that is now within the threshold or no longer matches the requested direction.",
+        "Because the checks are not repeated, the contract continues into `_leverageUp` or `_leverageDown` and performs the rebalance using the changed state."
+      ],
+      "lens": "temporal_staleness#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoExit cannot repay WETH debt for native-ETH pool positions",
+      "severity": "medium",
+      "location": "AutoExit.sol:175-190",
+      "description": "For vault-owned positions, the lend token is set to Currency.wrap(vault.asset()). A native-ETH pool represents ETH as Currency.wrap(address(0)), while a normal vault uses WETH as its asset. The equality check therefore fails even though WETH is the wrapped representation of the native pool currency, and the function reverts whenever debt is nonzero before repayment or finalization.",
+      "impact": "A vault-owned position containing native ETH and carrying outstanding WETH debt cannot be automatically exited through AutoExit. The position remains in the LP and the configured exit cannot complete until an external/manual recovery path is used.",
+      "exploit_steps": [
+        "Create a vault-owned position in a pool whose currency is native ETH and configure AutoExit.",
+        "Use a vault whose asset is WETH and create a loan with debt greater than zero.",
+        "Move the pool tick to an AutoExit trigger and call execute through the vault transform.",
+        "At AutoExit.sol:183-187, WETH does not equal either the native ETH currency or the other pool token, so the function reverts with InvalidConfig before debt repayment."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Token-1 AutoLend withdrawal rejects the exact upper-zone boundary",
+      "severity": "medium",
+      "location": "AutoLend.sol:484-500",
+      "description": "The token-1 withdrawal path reverts when currentTick >= tickUpper + upperTickZoneWithdraw. Consequently, the exact configured upper withdrawal boundary is treated as not ready. The token-0 path uses the opposite inequality and accepts its exact boundary (`currentTick >= tickLower - lowerTickZoneWithdraw`), and deposit treats the upper boundary as inclusive (`currentTick >= tickUpper + upperTickZone`).",
+      "impact": "An operator cannot withdraw a token-1-lent position at the exact upper withdrawal threshold. If price moves away immediately afterward, the position may remain outside the withdrawal zone and continue to be unavailable for re-entry until price returns, delaying access to the lent funds.",
+      "exploit_steps": [
+        "Deposit a position while it is above range so that token1 is recorded as the lent token.",
+        "Configure upperTickZoneWithdraw to N.",
+        "Move the pool tick to exactly tickUpper + N.",
+        "Call withdraw; _validateWithdrawTrigger reaches the token-1 branch and reverts with NotReady because the comparison uses >= instead of >."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Unbounded int24 tick-zone arithmetic causes valid AutoLend configurations to revert",
+      "severity": "medium",
+      "location": "AutoLend.sol:472-500",
+      "description": "The configuration accepts any nonnegative int24 zone value, but execution performs checked int24 arithmetic in `tickUpper + config.upperTickZone`, `tickLower - config.lowerTickZone`, `tickLower - config.lowerTickZoneWithdraw`, and `tickUpper + config.upperTickZoneWithdraw`. A valid pool tick near the int24 range combined with a large, valid int24 zone overflows and reverts instead of saturating or widening the trigger range.",
+      "impact": "Boundary configurations can permanently make deposit or withdraw automation revert for the position. For example, a maximum upper zone overflows for every normal Uniswap tick, so the operator cannot execute the corresponding AutoLend leg until the owner changes the configuration.",
+      "exploit_steps": [
+        "Configure a position with `upperTickZone = type(int24).max` and otherwise valid nonnegative zones.",
+        "Call deposit while the position is eligible for processing.",
+        "The expression `tickUpper + config.upperTickZone` overflows as an int24 and reverts before the trigger decision is made.",
+        "Alternatively, configure `lowerTickZoneWithdraw = type(int24).max` for a token-0-lent state and call withdraw; `tickLower - config.lowerTickZoneWithdraw` underflows and reverts."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoLend positions become unrecoverable after NFT transfer into a vault",
+      "severity": "medium",
+      "location": "AutoLend.sol:248 and AutoLend.sol:368-378",
+      "description": "A position may be deposited into AutoLend while owned by a non-vault address, but the recorded lend state is not invalidated if the NFT is later transferred into a vault. Subsequent `withdraw` calls reject the position through `_requireNonVaultPosition`, while `forceExit` requires `msg.sender` to equal the current NFT owner. The original owner can no longer call either recovery path, and the vault is not required to expose or invoke `forceExit`.",
+      "impact": "Transferring or depositing the NFT as vault collateral after AutoLend deposit can strand the associated ERC4626 shares and lent assets. If the receiving vault does not actively call AutoLend.forceExit, the original owner has no callable path to withdraw or recover those shares.",
+      "exploit_steps": [
+        "While an EOA owns an NFT with an active AutoLend configuration, call deposit so lendStates[tokenId] records vault shares.",
+        "Transfer the NFT to a registered vault as collateral.",
+        "Call withdraw as an authorized operator; `_requireNonVaultPosition` sees the vault owner and reverts with Unauthorized.",
+        "Call forceExit as the original NFT owner; `ownerOf(tokenId)` is now the vault, so the caller fails the equality check and reverts.",
+        "If the vault does not call forceExit on behalf of the position, the recorded shares remain inaccessible through AutoLend."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AutoExit cannot repay debt for native-ETH pools using a WETH vault",
+      "severity": "medium",
+      "location": "AutoExit.sol:178-188",
+      "description": "For vault-owned positions, the lend token is set to Currency.wrap(vault.asset()). A vault holding native-ETH collateral normally reports WETH as its ERC4626 asset, while a Uniswap pool containing native ETH represents that currency as address(0). The equality checks at lines 183-184 therefore fail even though WETH is the wrapped representation of the pool's native currency. When debt is nonzero, execution unconditionally reverts with InvalidConfig before _settleVaultDebt is called. The repayment route fields cannot fix this because the function rejects the position before attempting conversion.",
+      "impact": "A vault-owned position containing native ETH cannot be automatically exited while it has outstanding debt. At a trigger tick, every AutoExit execution reverts, leaving the position and debt outstanding and potentially exposing the user to continued interest, liquidation, or other vault health consequences.",
+      "exploit_steps": [
+        "Create or use a registered vault whose asset is WETH.",
+        "Deposit a position into that vault whose pool contains native ETH (Currency.wrap(address(0))) and another token, and ensure the position has positive vault debt.",
+        "Configure AutoExit for the position and move the pool tick to either configured trigger boundary.",
+        "Have an authorized operator call executeWithVault, allowing the vault to invoke execute.",
+        "The function sets lendToken to WETH, finds that it equals neither the native-ETH pool currency nor the other token, observes debt > 0, and reverts with InvalidConfig before any debt repayment or exit can occur."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "",
+      "poc": null
+    }
+  ]
+}

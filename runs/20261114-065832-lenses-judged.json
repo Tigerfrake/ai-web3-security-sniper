@@ -1,0 +1,875 @@
+{
+  "_meta": {
+    "target": "/home/tigefrake/Documents/Web3/Contests/Sherlock/Arcadia/arcadia-finance__arcadia-alm/src",
+    "codebase_chars": 638729,
+    "mode": "lenses-judged",
+    "model": "openai/gpt-5.6-luna"
+  },
+  "findings": [
+    {
+      "title": "Async deposit cap accounting can be bypassed after a favorable price move",
+      "severity": "medium",
+      "location": "core/ALMCore.sol:368-383 (recordDepositRequest); core/libraries/state/ShareLib.sol:99-121 (getPendingShares); core/ALMKeeperExtension.sol:766-781 (_settleDeposits); core/libraries/state/QueueLib.sol:295-310 and core/ALMCore.sol:475-530 (deposit claim path)",
+      "description": "At request time, recordDepositRequest reserves per-user capacity using an estimated pendingShares amount from ShareLib.getPendingShares(), based on the current spot price and the last stored exchange rate. Settlement later calculates the actual shares from the keeper plan's live trusted-price valuation, which can be higher after the market moves. No per-user-cap check is performed when the epoch is settled or when pendingShares is replaced by the actual claimable shares. During claimDeposit, creditDeposit subtracts the old estimated pendingShares and adds the actual shares, while _transferFromEscrow deliberately skips checkPerUserCap when receiver == controller; the internal _transfer also bypasses ALMCore's external transfer cap check.",
+      "impact": "A controller can deposit an amount that fits below perUserCap according to the stale request-time estimate, then receive more actual aLP than the cap after a favorable price move. This breaks the invariant that wallet balance plus pending and claimable shares cannot exceed perUserCap, allowing the configured anti-concentration limit to be bypassed.",
+      "exploit_steps": [
+        "Use a core whose holdings are primarily token1 and whose stored last exchange rate is based on price P0; choose a token0 async vault and a controller with no existing shares.",
+        "Submit a token0 deposit whose request-time getPendingShares estimate is just below the controller's remaining per-user cap. recordDepositRequest accepts it and records that estimate as pendingShares.",
+        "Before a keeper settles the pending epoch, cause the pool price to rise from P0 to P1. The deposited token0 is then worth more in token1, while the token1-heavy existing core value changes little.",
+        "Have an approved keeper clear and settle the deposit epoch. _settleDeposits mints the actual shares using the higher live valuation and does not revalidate the controller's per-user cap.",
+        "Call the async vault's deposit claim for the controller itself. creditDeposit replaces the estimated pending shares with the larger actual claimable amount, and _transferFromEscrow skips the cap check because receiver == controller.",
+        "The controller ends with a share balance exceeding perUserCap."
+      ],
+      "lens": "accounting#1, accounting#2, temporal_staleness#1",
+      "judge_note": "3 pass(es): accounting#1, accounting#2, temporal_staleness#1. Condition: A non-exempt controller's settlement-time share output exceeds its request-time reservation. Async deposits enforce the per-user cap only against request-time pendingShares. Settlement replaces that reservation with actual claimable shares without rechecking the cap, and claims to the controller bypass the receiver cap check.",
+      "poc": null
+    },
+    {
+      "title": "Asynchronous settlements permanently accept requests that round to zero output",
+      "severity": "medium",
+      "location": "core/types/PlanCache.sol:323-325 and core/ALMKeeperExtension.sol:746-779",
+      "description": "Settlement uses floor division for both asynchronous deposit shares and redeem assets: `shares0/1 = depositAssets.fullMulDiv(supplyBefore, valueUp)` and `assets0/1 = redeemShares.fullMulDiv(value, supplyBefore)`. There is no check that a positive request receives a nonzero output. The keeper then settles the epoch, moves deposit assets from escrow into the buffer or burns redeem shares, even when the calculated output is zero.",
+      "impact": "A positive asynchronous deposit can be irreversibly accepted while minting zero aLP, and a positive asynchronous redeem can burn shares while paying zero assets. Once the epoch is cleared and settled, the request can no longer be cancelled and the user cannot recover the input.",
+      "exploit_steps": [
+        "Seed or configure a core so that the existing value is greater than the aLP supply in the settlement units, for example `valueUp > supplyBefore`.",
+        "Submit a positive asynchronous deposit of one raw asset unit. The keeper clears it and includes a `SETTLE_REQUESTS` command; `depositAssets.fullMulDiv(supplyBefore, valueUp)` evaluates to zero.",
+        "The settlement moves the deposited asset into the core buffer and records an epoch output of zero shares. Claiming the settled deposit returns zero aLP and cancellation is no longer allowed.",
+        "Alternatively, submit a positive asynchronous redeem whose value is less than one raw unit of the vault asset. Settlement burns the escrowed shares and `redeemShares.fullMulDiv(value, supplyBefore)` evaluates to zero, leaving the user with no claimable assets."
+      ],
+      "lens": "lifecycle#1, edge_case_boundary#1",
+      "judge_note": "2 pass(es): lifecycle#1, edge_case_boundary#1. Condition: A positive async request rounds to zero output under the settlement valuation. Settlement accepts deposits with zero minted shares and burns redeems with zero assets because only the input side is checked for zero. The request is then consumed and the user cannot recover the deposited assets or burned shares.",
+      "poc": null
+    },
+    {
+      "title": "Reward accounting permanently discards sub-share emissions",
+      "severity": "medium",
+      "location": "core/libraries/state/RewardsLib.sol:287-310 and core/abstracts/mixins/RewardCheckpoint.sol:36-41",
+      "description": "RewardsLib.getRewardPerShare advances highWater to the full lifetime reward at lines 297-303, but only increases rewardPerShare by credit * 1e18 / supply at lines 305-310. If that division rounds to zero, the entire credit is nevertheless incorporated into highWater and can never be distributed later. The same issue occurs per holder in accrueBalanceReward: rewardPerSharePaid is advanced even when shares * (accumulator - paid) / 1e18 rounds to zero. Since every aLP transfer invokes _checkpoint and accrues balances before the transfer, a caller can repeatedly checkpoint small emissions and permanently discard them.",
+      "impact": "Reward tokens received by the core or earned from the gauge become permanently unclaimable. With a large share supply or small holder balances, repeated checkpoints can discard all emissions below the relevant division threshold, causing material loss to aLP holders and/or the protocol.",
+      "exploit_steps": [
+        "Hold aLP while the core has a large total supply, or arrange for a holder with a small aLP balance to receive emissions.",
+        "Allow a small amount of reward emission to accrue, such that credit * 1e18 < totalSupply, or such that the holder's balance * rewardPerShareDelta < 1e18.",
+        "Trigger a checkpoint through an aLP transfer, including repeated transfers between controlled accounts or other operations invoking RewardCheckpoint._beforeTokenTransfer.",
+        "Observe that rewardPerShare remains unchanged while highWater is advanced to total, or that the holder's rewardPerSharePaid is advanced while rewardOwed remains unchanged.",
+        "Repeat the process for subsequent emissions; each sub-threshold remainder is discarded and cannot be recovered by a later claim."
+      ],
+      "lens": "math_precision#1, math_precision#2",
+      "judge_note": "2 pass(es): math_precision#1, math_precision#2. Condition: A checkpoint's reward increment, or a holder's accrued amount, rounds below one reward unit. The global highWater and per-holder paid accumulator advance even when fixed-point division rounds the distributable amount to zero. Transfers, including zero-amount transfers, invoke checkpoints, allowing repeated truncation and permanent loss of emissions.",
+      "poc": null
+    },
+    {
+      "title": "Bounded synchronous redemptions use the base pool fee instead of the effective vault swap fee",
+      "severity": "medium",
+      "location": "vaults/ALMVaultSync.sol:385-393; vaults/types/Snapshot.sol:56-66 and 92-114",
+      "description": "Synchronous snapshots quote swaps using the caller-specific `beforeSwapFee` returned at `SnapshotLib.getSnapshot` line 65, but `_burnAndSwap` computes the bounded exit price limit using `IMetadexCLPool(POOL).fee()` at line 387. When the pool applies a dynamic or vault-specific fee where `beforeSwapFee` is greater than `fee()`, the calculated limit is too permissive. `_burnAndSwap` has no post-swap max-cost check; it only checks that the pool consumed the released input. Thus the effective swap can lose more than `maxSwapCostBps` while still succeeding.",
+      "impact": "A bounded exit can execute at a price and effective fee outside the configured maximum swap-cost loss. Redeemers can receive less than the protected amount, and the core's value is transferred to the pool/liquidity providers beyond the intended bound. If the fee relationship is reversed, valid exits can instead be unnecessarily reverted.",
+      "exploit_steps": [
+        "Use a pool configuration where `beforeSwapFee` for the synchronous vault is higher than the value returned by `fee()`.",
+        "Obtain aLP shares and call the bounded `ALMVaultSync.redeem` or `withdraw` path.",
+        "The vault computes `sqrtPriceLimitX96` with `SnapshotLib.getSwapCostLimit(..., IMetadexCLPool(POOL).fee(), ...)`, omitting the higher effective fee.",
+        "The pool executes the exact-input sale using the higher `beforeSwapFee`, moving farther in economic terms than the configured max-cost bound permits.",
+        "The transaction succeeds because `_burnAndSwap` only checks `amountSwapIn >= amountBurnIn`, with no check against the effective fee or realized swap cost."
+      ],
+      "lens": "math_precision#1",
+      "judge_note": "1 pass(es): math_precision#1. Condition: The effective beforeSwapFee for the synchronous vault differs from the pool's base fee(). Snapshot quoting uses the caller-specific effective fee, while bounded burns derive their price limit from fee(). A higher effective fee therefore permits an exit to exceed maxSwapCostBps without a post-swap cost check.",
+      "poc": null
+    },
+    {
+      "title": "Sequential upward rounding overstates asynchronous token0 deposit shares",
+      "severity": "medium",
+      "location": "core/libraries/state/ShareLib.sol:109-121",
+      "description": "For token0 deposits, getPendingShares computes the value as assets.fullMulDivUp(upperSqrtPriceX96, 1 << 96).fullMulDivUp(upperSqrtPriceX96, 1 << 96). This rounds up after the first multiplication/division and then multiplies the rounded intermediate again. The intended value is ceil(assets * upperSqrtPriceX96^2 / 2^192); the implemented value can exceed that ceiling by approximately the price ratio because the first intermediate rounding error is multiplied by the ratio in the second operation. For example, with a normalized sqrt-price ratio of 1.1 and one token0 asset, the exact value rounds up to 2, while the implementation computes ceil(ceil(1.1) * 1.1) = 3.",
+      "impact": "Pending share reservations can be materially inflated at non-integral prices. Because pendingShares count toward the per-user cap, valid asynchronous deposits can revert even though the actual settled share amount would fit under the cap. At sufficiently high prices, small deposits can also hit the uint128 pending-share cast and make the asynchronous deposit path unavailable.",
+      "exploit_steps": [
+        "Create or configure a core whose lastExchangeRate has approximately one share per unit of value and set a finite per-user cap close to the user's actual share entitlement.",
+        "Move the pool to a price where the token0 sqrt-price ratio relative to the last exchange-rate price is non-integral and greater than one; a ratio near 1.1 is sufficient.",
+        "Submit a token0 asynchronous deposit of one asset unit.",
+        "The implementation rounds the first conversion from 1.1 to 2 and the second conversion from 2.2 to 3, reserving three pending shares instead of the two-share ceiling of the correctly calculated value.",
+        "If the user's cap has room for two but not three shares, recordDepositRequest reverts through checkPerUserCap, blocking the otherwise valid deposit. With a sufficiently large ratio and amount, the same overstatement can cause the uint128 pending-share conversion to revert."
+      ],
+      "lens": "math_precision#2",
+      "judge_note": "1 pass(es): math_precision#2. Condition: Token0 deposits use a non-integral price and the account is near the per-user or representation cap. getPendingShares rounds up after each of two sequential price multiplications, which can materially exceed the single rounded-up exact value. This over-reserves pending shares and can reject otherwise valid deposits or hit the record representation limit.",
+      "poc": null
+    },
+    {
+      "title": "Protocol fee changes are applied retroactively to fees accrued by staked positions",
+      "severity": "medium",
+      "location": "core/ALMAdminExtension.sol:240-254 (setProtocolFees); core/libraries/state/RangesLib.sol:326-362 (collectFees); core/ALMCore.sol:302-335 (_burn)",
+      "description": "setProtocolFees attempts to crystallize fees under the old protocolSwapFeeBps by calling state.collectFees(), but RangesLib.collectFees only collects fees from unstaked positions and explicitly skips fee collection when unstakedLiquidity == 0. Fees accrued by staked sides therefore remain inside the position and are later processed by ALMCore._burn using the then-current state.config.protocolSwapFeeBps. The code silently assumes all fees affected by the configuration change were collected, although staked-position fees were not.",
+      "impact": "Fees accrued before a protocol fee change are split using the new fee rate when the staked position is later decreased or burned. Increasing the fee retroactively transfers additional value from existing LP holders to the protocol; decreasing it causes protocol fee leakage. Either outcome violates the intended fee snapshot at the time of fee accrual/configuration change.",
+      "exploit_steps": [
+        "Seed a core and have a keeper create and fully stake a range, leaving no unstaked liquidity for that range.",
+        "Allow swaps to accrue fees to the staked position while protocolSwapFeeBps is set to the old value.",
+        "Have the authorized admin call setProtocolFees with a different protocolSwapFeeBps. The collectFees call does not collect the staked position's fees because unstakedLiquidity is zero.",
+        "Later burn shares or execute a keeper decrease/unstake that collects the previously accrued staked-position fees.",
+        "Observe that ALMCore._burn calculates protocolFee0 and protocolFee1 using the new protocolSwapFeeBps, despite the fees having accrued before the change."
+      ],
+      "lens": "admin_config#1, temporal_staleness#1",
+      "judge_note": "2 pass(es): admin_config#1, temporal_staleness#1. Condition: Protocol swap fees change while staked-position fees remain uncollected. setProtocolFees collects only unstaked positions before changing the fee. Fees retained in staked NFTs are later split by the current protocolSwapFeeBps, applying the new rate retroactively to fees earned before the change.",
+      "poc": null
+    },
+    {
+      "title": "Anyone can permanently occupy the mint cap with shares sent to the core",
+      "severity": "medium",
+      "location": "core/ALMCore.sol:137-149",
+      "description": "ALMCore.mint() accepts any nonzero receiver and checks the per-user cap with state.checkPerUserCap(receiver, balanceOf(receiver) + shares). ShareLib.isCapExempt() explicitly exempts address(this), so minting directly to the core bypasses the per-user cap. There is no check preventing receiver == address(this). The core-held shares are not associated with any asynchronous claimable balance and cannot be redeemed by the attacker, but they remain included in totalSupply forever. This also contradicts ALMCoreViewLogic.maxMint(), which explicitly returns zero when receiver == address(core), indicating that direct core mints are not intended.",
+      "impact": "An attacker willing to provide the required pool-token payment can mint the remaining total-cap shares to the core itself. The core's balance then permanently occupies that supply capacity, causing synchronous mints and asynchronous deposit settlements to revert once the cap is reached. Existing holders can only partially restore capacity by burning their own shares; the attacker's core-held shares remain locked and cannot be burned through the public user or vault paths.",
+      "exploit_steps": [
+        "Wait until the core has been seeded and its total cap is configured.",
+        "Read totalSupply() and calculate a share amount that brings supply close to Config.totalCap.",
+        "Approve TOKEN0 and TOKEN1 to the core and call ALMCore.mint(shares, address(core)) directly.",
+        "The mint succeeds because receiver is nonzero, totalSupply remains within totalCap, and ShareLib.checkPerUserCap() skips address(core) as exempt.",
+        "Repeat with the remaining capacity, or mint the entire remaining amount in one transaction.",
+        "Further synchronous mints return zero capacity or revert, and keeper settlement of deposits reverts at ALMKeeperExtension._settleDeposits() when its total-cap check sees no remaining room."
+      ],
+      "lens": "adversarial#1",
+      "judge_note": "1 pass(es): adversarial#1. Condition: An attacker funds a mint whose receiver is the core and sufficient total-cap capacity remains. ALMCore.mint permits receiver == address(this), and the core is exempt from the per-user cap. Shares minted to the core cannot be redeemed and permanently consume total-cap capacity, enabling a self-funded supply-cap griefing attack.",
+      "poc": null
+    },
+    {
+      "title": "Approved keepers can monopolize execution with empty plans",
+      "severity": "medium",
+      "location": "core/ALMKeeperExtension.sol:72-146",
+      "description": "execute() does not require commands.length to be nonzero. An approved keeper can submit an empty plan with matching empty inputs. The function still passes all checks, updates config.lastPlanAt at line 103, collects fees, and writes a new Share.lastExchangeRate at line 146, even though no liquidity, swap, or request-settlement command was executed.",
+      "impact": "A malicious approved keeper can front-run legitimate keeper plans and reset lastPlanAt every minPlanInterval, causing all other keepers to revert with PlanTooSoon and delaying asynchronous settlements and liquidity management indefinitely until governance removes the keeper. The same empty-plan path also lets the keeper repeatedly rewrite the asynchronous deposit pricing reference to any trusted price within the configured deviation bands, potentially inflating pending-share reservations and causing otherwise valid deposits to hit the per-user cap.",
+      "exploit_steps": [
+        "Obtain keeper approval for an attacker-controlled address through ALMFactory.addKeeper().",
+        "Choose a trustedSqrtPriceX96 that satisfies the core's current spot and TWAP deviation checks.",
+        "Call ALMCore.execute() with commands = bytes(\"\") and inputs = new bytes[](0).",
+        "The delegated execute() accepts the empty plan, updates config.lastPlanAt, and stores a new last exchange rate despite performing no operational command.",
+        "Repeat the call once minPlanInterval has elapsed, or front-run every legitimate keeper plan with the empty call.",
+        "Observe that legitimate keeper executions revert with PlanTooSoon, leaving request settlement and rebalancing unavailable until the attacker keeper is removed."
+      ],
+      "lens": "adversarial#2",
+      "judge_note": "1 pass(es): adversarial#2. Condition: An approved keeper is malicious or compromised and can repeatedly submit empty plans. execute accepts empty commands, nevertheless updates lastPlanAt and the exchange-rate reference. A keeper can repeatedly reset the plan interval and delay other keepers' settlement and maintenance plans.",
+      "poc": null
+    },
+    {
+      "title": "Nominal payout accounting does not protect users from transfer-taxed pool and reward tokens",
+      "severity": "medium",
+      "location": "core/ALMCore.sol:265-266, core/ALMCore.sol:507-512, core/libraries/state/RewardsLib.sol:124-129",
+      "description": "Burns and asynchronous redeem claims calculate and consume nominal amounts, then transfer those amounts with `safeTransfer`. For example, `QueueLib.claimRedeem` decreases escrow by the nominal payout at QueueLib.sol:391-393 before ALMCore transfers the same nominal amount at ALMCore.sol:511-512. `_payBurn` likewise reports the nominal amount at ALMCore.sol:265-268. Reward claims reduce `lastRewardBalance` by the nominal amount and then transfer it at RewardsLib.sol:126-129. No balance-delta or recipient-amount check exists.",
+      "impact": "A fee-on-transfer pool token causes a burn or asynchronous redeem claimant to receive less than the amount returned and consumed from their claim, with the shortfall transferred to the token's fee recipient or burned. A fee-on-transfer reward token similarly causes the user's reward balance to be reduced by the full nominal reward while the user receives less. The protocol's payout and escrow invariants therefore do not hold for accepted token addresses.",
+      "exploit_steps": [
+        "Configure a core with a deflationary pool token as the directly paid asset, or configure a deflationary reward token and accrue a user reward.",
+        "For the pool-token case, call `ALMCore.burn` or claim a settled asynchronous redeem through `ALMVaultAsync`; for the reward case, call `ALMCore.claimEmissions` for an account with owed rewards.",
+        "The core decreases its internal buffer or escrow, or decreases the reward account and `lastRewardBalance`, by the nominal amount.",
+        "The token transfer applies its fee, so the receiver obtains less than the amount consumed from accounting. The difference is not restored to the claimant or the corresponding ledger."
+      ],
+      "lens": "external_calls#2",
+      "judge_note": "Not judged (missing from judge output).",
+      "poc": null
+    },
+    {
+      "title": "Fee-on-transfer pool tokens are credited at nominal amounts",
+      "severity": "low",
+      "location": "core/ALMCore.sol:167-190; core/ALMAdminExtension.sol:404-412",
+      "description": "The core transfers the requested token amounts with safeTransferFrom but never measures the balance increase. ALMCore.mint then credits amount0 and amount1 to poolTokens.buffer and mints shares as if the full amounts were received. The same nominal-credit assumption is made by seed, while asynchronous deposits record the requested assets after the vault has already transferred them.",
+      "impact": "With a fee-on-transfer pool token, the core receives less than the amount recorded in its buffer. The aLP supply is therefore undercollateralized and later solvency checks can permanently revert keeper plans, while users can receive less than their tracked entitlement. A fee-on-transfer token during seeding can also leave the core insolvent from initialization.",
+      "exploit_steps": [
+        "Use or register a pool whose token0 or token1 deducts a transfer fee while still returning success from transferFrom.",
+        "After initialization, approve the core and call ALMCore.mint for a positive share amount.",
+        "The core receives less than the requested payment, but ALMCore.mint applies the full requested amount to poolTokens.buffer and mints the full share amount.",
+        "Call a keeper plan, or otherwise reach State.checkSolvency; the tracked reserve is larger than the actual token balance and the operation reverts with AccountingMismatch.",
+        "Alternatively, seed with a fee-on-transfer token: seed records the nominal amount at ALMAdminExtension.sol:409 even though the core receives less."
+      ],
+      "lens": "external_calls#1, external_calls#2",
+      "judge_note": "2 pass(es): external_calls#1, external_calls#2. Condition: A pool token charges transfer fees or otherwise delivers less than the nominal transfer amount. Inbound transfers are credited using requested amounts rather than balance deltas, including synchronous minting and seeding. The ledger can therefore exceed actual token balances and cause insolvency or later operations to revert.",
+      "poc": null
+    },
+    {
+      "title": "Downward rebases can permanently block accounting checkpoints and solvency-gated operations",
+      "severity": "low",
+      "location": "core/libraries/state/RewardsLib.sol:324-340 and core/libraries/state/PoolTokensLib.sol:148-155",
+      "description": "The protocol treats stored reserve and reward balances as fixed quantities even when the underlying token balance can rebase. `PoolTokensLib.checkSolvency` rejects whenever the rebased balance is below tracked reserves. Independently, `RewardsLib.getRewardTotals` subtracts `state.rewards.lastRewardBalance` and, when applicable, pool-token reserves from the live balance without guarding against a lower balance. This subtraction is checked arithmetic and reverts on a downward rebase.",
+      "impact": "A downward rebase of a pool token makes keeper plans and asynchronous deposits fail their solvency checks, potentially preventing request settlement. A downward rebase of the reward token below `lastRewardBalance` causes every reward checkpoint, and therefore aLP transfers, mints, burns, and reward claims, to revert until the balance is restored. User funds and share operations can consequently be locked by an external token rebase.",
+      "exploit_steps": [
+        "Use a rebasing token as a pool token or as the configured reward token, and create tracked reserves or accrue a nonzero `lastRewardBalance`.",
+        "Trigger a negative rebase that reduces the core's live token balance below its tracked reserve or measured reward balance.",
+        "For a pool-token rebase, submit an asynchronous deposit or have a keeper execute a plan; `checkSolvency` at PoolTokensLib.sol:153-154 reverts.",
+        "For a reward-token rebase, call any aLP transfer or other operation that invokes `_checkpoint`; `RewardsLib.getRewardTotals` underflows while subtracting the stale balance at line 339 and reverts."
+      ],
+      "lens": "external_calls#1, external_calls#2",
+      "judge_note": "2 pass(es): external_calls#1, external_calls#2. Condition: A pool token or reward token undergoes a downward rebase or other unsolicited balance decrease. Downward rebases of pool tokens make tracked reserves exceed live balances and fail solvency or payout operations; downward rebases of the reward token make checked subtraction below lastRewardBalance revert. Finding 13 combines both distinct reserve-solvency and reward-checkpoint failures.",
+      "poc": null
+    },
+    {
+      "title": "Total-cap setter accepts zero or a value below live supply and blocks all new deposits",
+      "severity": "low",
+      "location": "core/ALMAdminExtension.sol:123-150; core/ALMCore.sol:145-149; core/ALMKeeperExtension.sol:770-774",
+      "description": "setTotalCap and lowerTotalCap write the new cap without requiring it to be nonzero or at least the current totalSupply. ALMCore.mint rejects any mint for which supplyBefore + shares exceeds the cap, and keeper settlement of every nonzero asynchronous deposit performs the same check before minting escrowed shares.",
+      "impact": "An admin can set totalCap to zero or below the current supply, making synchronous deposits and mints revert and preventing keepers from settling asynchronous deposits. Deposits may continue to be accepted into the pending queue, but they cannot be converted into shares until governance raises the cap again, creating a recoverable denial of service for entry and queued settlement.",
+      "exploit_steps": [
+        "Seed the core and let it reach a nonzero totalSupply.",
+        "Create a pending asynchronous deposit, or prepare a normal synchronous deposit.",
+        "Have the admin call setTotalCap(core, 0), or lowerTotalCap(core, valueLessThanCurrentSupply).",
+        "Call the synchronous vault deposit or mint; ALMCore.mint reverts at checkTotalCap.",
+        "Have a keeper clear and attempt to settle an asynchronous deposit; ALMKeeperExtension._settleDeposits reverts at checkTotalCap(totalSupply() + shares).",
+        "The affected requests remain pending until governance restores a sufficient cap, while pending users can only cancel rather than settle."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "1 pass(es): admin_config#1. Condition: A trusted administrator sets totalCap to zero or below the current supply. The setter does not preserve the live supply invariant, so synchronous mints and async deposit settlements can be blocked until governance raises the cap again.",
+      "poc": null
+    },
+    {
+      "title": "Per-user cap can be set to zero and disables ordinary share issuance and transfers",
+      "severity": "low",
+      "location": "core/ALMAdminExtension.sol:77-104; core/libraries/state/ShareLib.sol:47-59; core/ALMCore.sol:145-149 and 99-112",
+      "description": "setPerUserCap writes any uint256 value, including zero, with no live-state or nonzero validation. ShareLib.checkPerUserCap is enforced on minting and on transfers to non-exempt recipients, and asynchronous deposit requests also invoke the check after recording the request.",
+      "impact": "Setting perUserCap to zero prevents every non-exempt account from receiving newly minted shares or transferred shares. New asynchronous deposits revert, and existing users cannot transfer shares to a recipient with a positive resulting balance. Only exempt accounts and exit paths remain usable until governance restores the cap.",
+      "exploit_steps": [
+        "Seed the core and ensure at least one non-exempt user holds aLP.",
+        "Have the admin call setPerUserCap(core, 0).",
+        "Attempt a synchronous mint to any non-exempt receiver; ALMCore.mint calls checkPerUserCap and reverts.",
+        "Attempt to transfer any positive amount to a non-exempt recipient; ALMCore.transfer or transferFrom reverts after the transfer logic reaches checkPerUserCap.",
+        "Attempt an asynchronous deposit for a nonzero amount; recordDepositRequest reaches checkPerUserCap and the whole transaction reverts."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "1 pass(es): admin_config#1. Condition: A trusted administrator sets perUserCap to zero or otherwise below users' intended balances. A zero cap blocks ordinary non-exempt share issuance and transfers while leaving only exempt accounts and exit paths usable.",
+      "poc": null
+    },
+    {
+      "title": "setDeviation accepts zero bands and out-of-history TWAP windows that can disable live operations",
+      "severity": "low",
+      "location": "core/ALMAdminExtension.sol:204-220; core/libraries/state/ConfigLib.sol:59-85; core/libraries/logic/ALMCoreViewLogic.sol:744-760; core/ALMCore.sol:150-154; core/ALMKeeperExtension.sol:99-101",
+      "description": "`setDeviation()` validates only that `newTwapWindow` is nonzero. The three deviation bands may be set to zero, and the TWAP window is not checked against the pool's available observation history. With zero bands, `CLMath.getBand()` produces an exact-price interval. If the spot price differs from the TWAP, `quotable()` becomes false, synchronous vault entries and exits are blocked, and `ALMCore.mint()` reverts with `PriceDeviation`. Setting both trusted bands to zero also makes keeper execution impossible unless spot, TWAP, and the supplied trusted price are exactly equal. Separately, setting a nonzero window older than the pool's oldest observation causes `MetadexOracle.consult()`/`pool.observe()` to revert, which propagates through sync accounting, mint checks, keeper plans, and queue settlement.",
+      "impact": "A reachable admin configuration can deny synchronous deposits, mints, redemptions, withdrawals, keeper rebalancing, and asynchronous settlement for a live core. Pending requests may remain unsettled until governance restores a usable configuration.",
+      "exploit_steps": [
+        "On a live core whose spot price differs from its TWAP, the factory admin calls `setDeviation(core, nonzeroWindow, 0, 0, 0)`.",
+        "A user calls a synchronous vault's `maxDeposit`, `maxRedeem`, `deposit`, or `redeem`; the quotability check or core TWAP check rejects the operation because the exact zero-width band does not contain both prices.",
+        "A keeper attempts `ALMCore.execute()`; `checkTrustedDeviation()` requires the spot and TWAP to equal the trusted price when the trusted bands are zero, so the plan reverts.",
+        "Alternatively, the admin sets `newTwapWindow` to a duration older than the pool's oldest observation. Subsequent calls to `MetadexOracle.consult()` revert, disabling the same operational paths."
+      ],
+      "lens": "admin_config#1, admin_config#2",
+      "judge_note": "2 pass(es): admin_config#1, admin_config#2. Condition: A trusted administrator configures zero deviation bands or a TWAP window outside the pool's observation history. The setter validates only that the TWAP window is nonzero. Exact-price bands or an unavailable historical observation can make minting, vault quoting, keeper execution, and async settlement revert.",
+      "poc": null
+    },
+    {
+      "title": "Plan limits can be configured so swaps or all keeper plans are unavailable",
+      "severity": "low",
+      "location": "core/ALMAdminExtension.sol:160-174; core/ALMKeeperExtension.sol:590-600; vaults/types/Snapshot.sol:104-114; vaults/ALMVaultSync.sol:382-394",
+      "description": "`setPlanLimits()` permits `maxSwapCostBps == 0`, `maxShortfallBps == 0`, and an arbitrary `minPlanInterval` up to `uint32.max`. With `maxSwapCostBps == 0`, keeper swaps must return at least the spot-price value of their input, which is impossible for any positive-fee pool because the output is reduced by the pool fee. Synchronous bounded swaps also receive an exact spot-price limit when the configured swap-cost band is zero, so operations that need to swap the opposite pool token revert. If `minPlanInterval` is set to `type(uint32).max` after a recent plan, every subsequent keeper execution reverts with `PlanTooSoon` for roughly 136 years.",
+      "impact": "A live core can lose its ability to execute required rebalancing swaps and single-asset vault exits, or can have all keeper plans\u2014including asynchronous request settlement and position maintenance\u2014denied for an effectively permanent period. This strands pending request liquidity until governance restores the limits.",
+      "exploit_steps": [
+        "The factory admin calls `setPlanLimits(core, existingShortfall, 0, existingInterval)` on a core whose pool charges a nonzero swap fee.",
+        "A keeper submits a plan containing `SWAP_VIA_POOL` or `SWAP_VIA_ROUTER`; `_applySwap()` compares the output with the full spot-price value and reverts with `MaxSwapCostExceeded`.",
+        "A user attempts a synchronous deposit, mint, redemption, or withdrawal that requires swapping one pool token into the other; the zero-cost swap limit prevents the swap and the vault operation reverts.",
+        "Alternatively, after a successful plan, the admin calls `setPlanLimits(core, existingShortfall, existingSwapCost, type(uint32).max)`.",
+        "The next keeper calls `execute()` and fails the `lastPlanAt + minPlanInterval` check, preventing all keeper plans and asynchronous settlement until the interval expires or governance changes the setting."
+      ],
+      "lens": "admin_config#1, admin_config#2",
+      "judge_note": "2 pass(es): admin_config#1, admin_config#2. Condition: A trusted administrator sets maxSwapCostBps to zero or configures an effectively prohibitive minPlanInterval. The plan-limit setter permits configurations that make nontrivial swaps fail or prevent subsequent keeper plans for an effectively permanent period, including async settlement and maintenance.",
+      "poc": null
+    },
+    {
+      "title": "Protocol fee recipient can be set to an async vault, permanently locking fees",
+      "severity": "low",
+      "location": "factory/ALMFactory.sol:177-184; core/ALMAdminExtension.sol:229-256, 265-289; vaults/ALMVaultAsync.sol:23-404",
+      "description": "Both core creation and later fee-recipient updates only reject the zero address and the core itself. They do not reject the core's asynchronous vaults or other protocol contracts without token-recovery functionality. `payProtocolFees()` transfers pool-token and reward-token protocol fees directly to `state.config.feeRecipient`. `ALMVaultAsync` has no sweep or rescue function, unlike `ALMVaultSync.sweep()`, so tokens transferred to an async vault cannot be recovered or claimed from that vault.",
+      "impact": "If governance configures an async vault as the fee recipient, all subsequently paid protocol fees sent there are permanently stranded. This can affect both pool tokens and the reward token when the reward token is one of the pool tokens or is otherwise paid by `payProtocolFees()`.",
+      "exploit_steps": [
+        "Determine the deterministic address of `ASYNC_VAULT0` or `ASYNC_VAULT1` for a live core.",
+        "The factory admin calls `ALMFactory.setProtocolFees(core, emissionFee, swapFee, asyncVaultAddress)`, or the steward creates a core with that address as `feeRecipient`; both paths pass the existing recipient checks.",
+        "Accrue protocol fees through pool-fee collection, gauge emissions, or existing fee ledgers.",
+        "Any caller invokes `ALMCore.payProtocolFees()`.",
+        "The core transfers the protocol fee balances to the async vault address, where no function exists to transfer those unsolicited balances out."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "1 pass(es): admin_config#2. Condition: A trusted administrator configures an asynchronous vault as feeRecipient. payProtocolFees sends pool and reward tokens directly to the configured recipient, while ALMVaultAsync exposes no recovery or sweep function, permanently stranding those fees.",
+      "poc": null
+    },
+    {
+      "title": "Penalty-window reward accounting is skipped when cached windowEnd is zero",
+      "severity": "low",
+      "location": "core/libraries/state/RewardsLib.sol:275-294",
+      "description": "RewardsLib.getRewardPerShare() only calls EmissionsLogic.getHiddenEmissions() when state.config.windowEnd != 0. However, windowEnd is merely a cached value populated when a range is staked or during a prior checkpoint. If the cached value is zero and the gauge factory later changes its effective penalty configuration to enable a penalty window for an already-staked range, the function does not inspect the current penalty configuration or stakedBlock and treats the range's hidden emissions as immediately distributable. The live penalty configuration is read elsewhere by EmissionsLogic.getHiddenEmissions() and RangesLib.claimableTokenIds(), demonstrating that the configuration can change independently of the cached windowEnd.",
+      "impact": "Emissions accrued during the newly enabled penalty window are credited to aLP holders before the window expires. A holder can crystallize those rewards through a transfer and later claim them, bypassing the intended penalty-window withholding and causing incorrect reward allocation.",
+      "exploit_steps": [
+        "Stake a range while the gauge factory's effective penaltyRate is zero (or minStakeBlocks is zero), and cause a reward checkpoint after any prior window has ended so state.config.windowEnd becomes zero.",
+        "Have the gauge factory governance update the gauge's effective penalty configuration to a nonzero penaltyRate and minStakeBlocks while the existing range's stakedBlock is still inside the newly configured window.",
+        "Before the new window expires, transfer aLP shares or perform another state-changing share interaction. RewardCheckpoint invokes RewardsLib.checkpoint(), whose getRewardPerShare() skips getHiddenEmissions() because the cached windowEnd is zero.",
+        "The checkpoint credits the holder's share of the range's emissions as ordinary rewards even though EmissionsLogic.isPenaltyWindowOpen() would return true under the current gauge configuration.",
+        "After the penalty window expires and the gauge emissions become claimable, claim the previously crystallized rewards."
+      ],
+      "lens": "temporal_staleness#2, edge_case_boundary#2",
+      "judge_note": "2 pass(es): temporal_staleness#2, edge_case_boundary#2. Condition: A penalty window becomes active while cached windowEnd is zero, including the uint48 truncation edge case. RewardsLib skips hidden-emission calculation whenever cached windowEnd is zero, even when live penalty configuration and stakedBlock indicate an open window. The same sentinel failure occurs when a computed window end truncates to zero.",
+      "poc": null
+    },
+    {
+      "title": "Low raw prices create a minimum-price wall for token1-side synchronous mints",
+      "severity": "low",
+      "location": "vaults/libraries/math/MintOptimizationMath.sol:181-185 and shared/libraries/math/CLMath.sol:160-175",
+      "description": "For a token1 vault mint (`zeroForOne == false`), `MintOptimizationMath.maxMint` computes `priceX96 = floor(sqrtPriceX96^2 / 2^96)` and returns zero whenever `priceX96 == 0`. At the same low-price boundary, `CLMath.getAmount0ForLiquidityRoundingUp` reverts when `floor(sqrtPriceAX96 * sqrtPriceBX96 / 2^96) == 0`. These checks impose a raw-unit price floor even though the pool's sqrt price remains within the valid TickMath range.",
+      "impact": "At valid but sufficiently low pool prices, the token1 vault reports that no shares can be minted and synchronous mint/deposit calculations can revert for ranges whose token0 amount is required. This can deny otherwise valid entry into the core until the pool price moves away from the boundary; the wall is caused by integer precision rather than a configured risk limit.",
+      "exploit_steps": [
+        "Use a valid pool whose spot and TWAP sqrt prices are below `2^48`, so `floor(sqrtPriceX96^2 / 2^96) == 0`, while remaining within the pool's valid TickMath range and the core's deviation bands.",
+        "Ensure the core has a range at or above the current price, so a mint requires a positive token0 amount and `getAmount0ForLiquidityRoundingUp` is reached.",
+        "Call the token1 synchronous vault's `maxMint`; `MintOptimizationMath.maxMint` returns zero because `priceX96 == 0`.",
+        "Attempt a synchronous mint or preview for a positive share amount. The mint amount calculation reaches `CLMath.getAmount0ForLiquidityRoundingUp`, observes `intermediate == 0`, and reverts with `NoLiquidityForToken0`."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "1 pass(es): edge_case_boundary#1. Condition: The pool reaches a valid but extremely low raw-unit price where floor(sqrtPriceX96\u00b2 / 2^96) is zero. Token1-side mint optimization returns zero or underlying liquidity math reverts at this precision boundary despite the pool price remaining within TickMath's valid range.",
+      "poc": null
+    },
+    {
+      "title": "Async deposit records cannot represent the configured uint128 share-cap range",
+      "severity": "low",
+      "location": "core/libraries/state/QueueLib.sol:408-424",
+      "description": "The protocol allows totalCap, perUserCap, and pending share amounts to use uint128-sized values, but each controller record stores pendingShares as uint96. QueueLib.record unconditionally executes SafeCastLib.toUint96(record_.pendingShares + pendingShares). A valid configuration and deposit can therefore exceed the record's uint96 representation even though it remains within the configured uint128 caps.",
+      "impact": "Asynchronous deposits revert for affected controllers, preventing users from entering the asynchronous vault and potentially blocking deposits for the core if its exchange rate makes ordinary deposits reserve more than 2^96 shares. The failure is not validated when caps or exchange rates are configured.",
+      "exploit_steps": [
+        "Configure totalCap and perUserCap above type(uint96).max, which is permitted by ALMAdminExtension._setTotalCap and _setPerUserCap because they only cast to uint128.",
+        "Seed the core with a supply above type(uint96).max and a sufficiently small token value so that ShareLib.getPendingShares for a nonzero deposit is greater than type(uint96).max.",
+        "Call ALMVaultAsync.requestDeposit with a nonzero asset amount.",
+        "The vault transfers the assets to the core, but ALMCore.recordDepositRequest reverts at QueueLib.record's SafeCastLib.toUint96 conversion, so the asynchronous deposit path is unusable for that valid configuration."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "1 pass(es): edge_case_boundary#2. Condition: A controller's accumulated pending share reservation exceeds uint96 while remaining within the configured uint128 caps. Queue records cast pendingShares to uint96 without validating this limit when caps or exchange rates are configured, causing otherwise cap-valid async deposits to revert.",
+      "poc": null
+    },
+    {
+      "title": "Keeper plans permanently fail once block timestamps exceed uint32",
+      "severity": "low",
+      "location": "core/ALMKeeperExtension.sol:102-104",
+      "description": "Every keeper execution stores block.timestamp in Config.lastPlanAt using SafeCastLib.toUint32(block.timestamp). The cast succeeds through timestamp 2^32-1 but reverts at timestamp 2^32 and thereafter. No alternative timestamp representation or recovery path exists.",
+      "impact": "All keeper plans permanently revert after the uint32 timestamp boundary. Liquidity rebalancing, swaps, asynchronous queue clearing, and settlement stop functioning, leaving future requests pending and preventing normal core maintenance.",
+      "exploit_steps": [
+        "Advance the chain timestamp to 2^32 seconds since the Unix epoch or later.",
+        "Have an otherwise authorized keeper call ALMCore.execute with any valid plan and trusted price.",
+        "Execution reaches ALMKeeperExtension.execute and reverts at SafeCastLib.toUint32(block.timestamp).",
+        "Repeat with any plan; every execution continues to revert, so asynchronous requests cannot be cleared or settled and liquidity-management plans cannot run."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "1 pass(es): edge_case_boundary#2. Condition: Block timestamps reach or exceed 2^32 seconds. Every keeper execution casts block.timestamp to uint32, so all plans revert after the cast boundary and keeper maintenance and async settlement stop functioning.",
+      "poc": null
+    }
+  ],
+  "rejected": [],
+  "raw_findings": [
+    {
+      "title": "Settled deposits can exceed the per-user cap reserved at request time",
+      "severity": "medium",
+      "location": "core/ALMKeeperExtension.sol:766-780; core/ALMCore.sol:475-489",
+      "description": "The deposit request checks the per-user cap only against the estimated `pendingShares` calculated when the request is recorded. During settlement, `_settleDeposits()` checks only the total supply cap before minting the actual shares and never checks the controller's per-user cap. The actual settlement shares are priced using the keeper plan's trusted price, which may differ from the request-time spot and last exchange-rate price within the configured deviation bands. Consequently, the actual minted shares can exceed the `pendingShares` reservation. When the controller claims to itself, `_transferFromEscrow()` also skips the per-user-cap check because it only checks `if (receiver != controller)`.",
+      "impact": "A non-exempt controller can receive and hold more aLP than `Config.perUserCap`, violating the protocol's stated per-user accounting invariant and bypassing the cap's intended concentration limit. The excess shares are minted into escrow and become claimable without any later cap enforcement.",
+      "exploit_steps": [
+        "Ensure the core is seeded and configured with a nonzero per-user cap and nonzero price-deviation bands.",
+        "Use a token0 asynchronous vault to submit a deposit for controller C at spot price P. `requestDeposit()` records an estimated pending share amount based on the larger of P and the previous exchange-rate price.",
+        "Before the request is settled, move or wait for the pool price and have an approved keeper execute a plan with trusted price T greater than both the request-time spot and the previous exchange-rate price, while remaining inside the configured trusted-price and TWAP bands. A token1-heavy core portfolio makes the higher token0 valuation increase the actual settled share amount.",
+        "The keeper clears and settles the deposit. `_settleDeposits()` mints the actual share amount to the core escrow, checks only `totalSupply() + shares`, and does not check controller C's cap.",
+        "Call the asynchronous vault's `deposit(assets, C, C)` to credit and transfer the settled shares to C. `_transferFromEscrow()` skips `checkPerUserCap` because the receiver equals the controller.",
+        "C now holds balance plus claimable/pending accounting above `Config.perUserCap`."
+      ],
+      "lens": "accounting#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Settled asynchronous deposits can exceed the per-user share cap",
+      "severity": "medium",
+      "location": "core/libraries/state/QueueLib.sol:295-310",
+      "description": "The deposit request reserves `pendingShares` using the last exchange rate, and `recordDepositRequest` checks the per-user cap against that reservation. When the epoch is settled, `creditDeposit` subtracts the recorded `pendingShares` but adds the actual `shares` calculated for the epoch, without rechecking the per-user cap. If the core's value decreases after the request and before settlement, the actual shares can exceed the pending reservation. The resulting `claimableShares` can therefore put `balanceOf(controller) + claimableShares + pendingShares` above `config.perUserCap`, violating the stated invariant.",
+      "impact": "A non-exempt account can receive more claimable aLP than the configured per-user cap. The account can claim all of those shares because `claimDeposit` also does not perform a post-settlement cap check. This bypasses the per-user exposure limit and causes the cap accounting to become inconsistent.",
+      "exploit_steps": [
+        "Assume a seeded core with a nonzero per-user cap and a nonzero allowed plan shortfall.",
+        "Choose a controller whose existing balance plus a new deposit's estimated pending shares is just below the per-user cap.",
+        "Submit an asynchronous deposit. `getPendingShares` records the deposit's reservation at the current `lastExchangeRate`, and `recordDepositRequest` accepts it because the reservation remains below the cap.",
+        "Before the request is settled, execute a permitted keeper plan that reduces the core's value per share, for example through an allowed swap cost or other plan loss within `maxShortfallBps`.",
+        "Clear and settle the deposit epoch. The keeper calculates and mints shares using the lower post-plan value, so the actual epoch output is greater than the request's recorded `pendingShares`.",
+        "Call `deposit`/`claimDepositRequest` for the controller. `creditDeposit` moves the larger actual amount into `claimableShares` without checking the cap, and the shares can then be transferred from escrow to the receiver."
+      ],
+      "lens": "accounting#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Asynchronous settlements can permanently consume requests with zero output",
+      "severity": "medium",
+      "location": "core/libraries/state/PlanCache.sol:323-380; core/ALMKeeperExtension.sol:766-781; core/libraries/state/QueueLib.sol:266-283",
+      "description": "PlanCacheLib.getSettlementAmountsOut() calculates deposit shares and redeem assets with floor division: `shares0 = depositValue0.fullMulDiv(cache.supplyBefore, valueUp)`, `shares1 = depositValue1.fullMulDiv(cache.supplyBefore, valueUp)`, and `assets0/assets1 = ...fullMulDiv(...)`. These values may be zero for a nonzero deposit or redeem. ALMKeeperExtension._settleDeposits() only returns when `assets == 0`, not when `shares == 0`, and therefore mints zero shares and calls settleEpoch with zero output. Likewise, _settleRedeems() only returns when `shares == 0`; it burns the escrowed shares and calls QueueLib.settleRedeems() even when `assets == 0`. The subsequent claim paths consume the request's claimable input while transferring zero output.",
+      "impact": "A nonzero asynchronous deposit can be moved into the core's buffer and later claimed for zero aLP shares. A nonzero asynchronous redeem can have its aLP burned and later claim zero pool tokens. The affected user's assets or shares are permanently lost and the value is retained by the remaining LP holders/core.",
+      "exploit_steps": [
+        "For a deposit, choose a nonzero asset amount whose pro-rata share calculation satisfies `depositValue * totalSupply < valueUp` so the keeper settlement amount rounds to zero shares; this is reachable for dust-sized deposits or when the core's share price is sufficiently high.",
+        "Submit the deposit request through ALMVaultAsync and have a keeper clear and settle the epoch.",
+        "Observe that _settleDeposits() mints zero shares and records an epoch output of zero despite the epoch containing the user's nonzero assets.",
+        "Call the asynchronous deposit claim for the settled input amount. QueueLib.takeClaimable() removes the claimable assets, while ALMCore.claimDepositRequest() transfers zero aLP shares.",
+        "Alternatively, submit a redeem request for a nonzero share amount whose pro-rata asset payout rounds to zero, have the keeper clear and settle it, and then claim the redeem. The shares are burned during settlement and the claim transfers zero assets."
+      ],
+      "lens": "lifecycle#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Repeated zero-value transfers can permanently erase emissions through accumulator truncation",
+      "severity": "medium",
+      "location": "core/libraries/state/RewardsLib.sol:296-310; core/abstracts/mixins/RewardCheckpoint.sol:36-42",
+      "description": "RewardsLib advances `highWater` to the full lifetime reward `total`, but increases `rewardPerShare` by `credit.fullMulDiv(1e18, supply)`, which rounds down. Any remainder below one share-unit is therefore discarded permanently because `highWater` has already consumed the corresponding reward. Every aLP transfer invokes `_checkpoint()` before moving balances, including zero-amount transfers, so an attacker can force frequent checkpoints and ensure each individual reward increment is truncated instead of allowing rewards to accumulate into a distributable increment.",
+      "impact": "Emission rewards can be permanently withheld from all aLP holders. The loss per checkpoint can approach `supply / 1e18` reward-token units and compounds over repeated checkpoints; with a large share supply and frequent emissions, this becomes material.",
+      "exploit_steps": [
+        "Ensure the core has a sufficiently large aLP supply such that a small reward increment satisfies `credit * 1e18 < totalSupply()`.",
+        "Wait until a small amount of reward accrues in the gauge or is received by the core.",
+        "Call `ALMCore.transfer(attacker, 0)` or another zero-value transfer. The transfer hook calls `_checkpoint()`.",
+        "Observe that `highWater` advances to `total`, while `rewardPerShare` increases by zero (or by a floored amount smaller than the exact increment).",
+        "Repeat after each small reward increment; the discarded remainder is never recoverable by later checkpoints."
+      ],
+      "lens": "math_precision#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Bounded synchronous redemptions use the base pool fee instead of the effective vault swap fee",
+      "severity": "medium",
+      "location": "vaults/ALMVaultSync.sol:385-393; vaults/types/Snapshot.sol:56-66 and 92-114",
+      "description": "Synchronous snapshots quote swaps using the caller-specific `beforeSwapFee` returned at `SnapshotLib.getSnapshot` line 65, but `_burnAndSwap` computes the bounded exit price limit using `IMetadexCLPool(POOL).fee()` at line 387. When the pool applies a dynamic or vault-specific fee where `beforeSwapFee` is greater than `fee()`, the calculated limit is too permissive. `_burnAndSwap` has no post-swap max-cost check; it only checks that the pool consumed the released input. Thus the effective swap can lose more than `maxSwapCostBps` while still succeeding.",
+      "impact": "A bounded exit can execute at a price and effective fee outside the configured maximum swap-cost loss. Redeemers can receive less than the protected amount, and the core's value is transferred to the pool/liquidity providers beyond the intended bound. If the fee relationship is reversed, valid exits can instead be unnecessarily reverted.",
+      "exploit_steps": [
+        "Use a pool configuration where `beforeSwapFee` for the synchronous vault is higher than the value returned by `fee()`.",
+        "Obtain aLP shares and call the bounded `ALMVaultSync.redeem` or `withdraw` path.",
+        "The vault computes `sqrtPriceLimitX96` with `SnapshotLib.getSwapCostLimit(..., IMetadexCLPool(POOL).fee(), ...)`, omitting the higher effective fee.",
+        "The pool executes the exact-input sale using the higher `beforeSwapFee`, moving farther in economic terms than the configured max-cost bound permits.",
+        "The transaction succeeds because `_burnAndSwap` only checks `amountSwapIn >= amountBurnIn`, with no check against the effective fee or realized swap cost."
+      ],
+      "lens": "math_precision#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Reward accounting permanently discards sub-share emissions",
+      "severity": "medium",
+      "location": "core/libraries/state/RewardsLib.sol:287-310 and core/abstracts/mixins/RewardCheckpoint.sol:36-41",
+      "description": "RewardsLib.getRewardPerShare advances highWater to the full lifetime reward at lines 297-303, but only increases rewardPerShare by credit * 1e18 / supply at lines 305-310. If that division rounds to zero, the entire credit is nevertheless incorporated into highWater and can never be distributed later. The same issue occurs per holder in accrueBalanceReward: rewardPerSharePaid is advanced even when shares * (accumulator - paid) / 1e18 rounds to zero. Since every aLP transfer invokes _checkpoint and accrues balances before the transfer, a caller can repeatedly checkpoint small emissions and permanently discard them.",
+      "impact": "Reward tokens received by the core or earned from the gauge become permanently unclaimable. With a large share supply or small holder balances, repeated checkpoints can discard all emissions below the relevant division threshold, causing material loss to aLP holders and/or the protocol.",
+      "exploit_steps": [
+        "Hold aLP while the core has a large total supply, or arrange for a holder with a small aLP balance to receive emissions.",
+        "Allow a small amount of reward emission to accrue, such that credit * 1e18 < totalSupply, or such that the holder's balance * rewardPerShareDelta < 1e18.",
+        "Trigger a checkpoint through an aLP transfer, including repeated transfers between controlled accounts or other operations invoking RewardCheckpoint._beforeTokenTransfer.",
+        "Observe that rewardPerShare remains unchanged while highWater is advanced to total, or that the holder's rewardPerSharePaid is advanced while rewardOwed remains unchanged.",
+        "Repeat the process for subsequent emissions; each sub-threshold remainder is discarded and cannot be recovered by a later claim."
+      ],
+      "lens": "math_precision#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Sequential upward rounding overstates asynchronous token0 deposit shares",
+      "severity": "medium",
+      "location": "core/libraries/state/ShareLib.sol:109-121",
+      "description": "For token0 deposits, getPendingShares computes the value as assets.fullMulDivUp(upperSqrtPriceX96, 1 << 96).fullMulDivUp(upperSqrtPriceX96, 1 << 96). This rounds up after the first multiplication/division and then multiplies the rounded intermediate again. The intended value is ceil(assets * upperSqrtPriceX96^2 / 2^192); the implemented value can exceed that ceiling by approximately the price ratio because the first intermediate rounding error is multiplied by the ratio in the second operation. For example, with a normalized sqrt-price ratio of 1.1 and one token0 asset, the exact value rounds up to 2, while the implementation computes ceil(ceil(1.1) * 1.1) = 3.",
+      "impact": "Pending share reservations can be materially inflated at non-integral prices. Because pendingShares count toward the per-user cap, valid asynchronous deposits can revert even though the actual settled share amount would fit under the cap. At sufficiently high prices, small deposits can also hit the uint128 pending-share cast and make the asynchronous deposit path unavailable.",
+      "exploit_steps": [
+        "Create or configure a core whose lastExchangeRate has approximately one share per unit of value and set a finite per-user cap close to the user's actual share entitlement.",
+        "Move the pool to a price where the token0 sqrt-price ratio relative to the last exchange-rate price is non-integral and greater than one; a ratio near 1.1 is sufficient.",
+        "Submit a token0 asynchronous deposit of one asset unit.",
+        "The implementation rounds the first conversion from 1.1 to 2 and the second conversion from 2.2 to 3, reserving three pending shares instead of the two-share ceiling of the correctly calculated value.",
+        "If the user's cap has room for two but not three shares, recordDepositRequest reverts through checkPerUserCap, blocking the otherwise valid deposit. With a sufficiently large ratio and amount, the same overstatement can cause the uint128 pending-share conversion to revert."
+      ],
+      "lens": "math_precision#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Fee-on-transfer pool tokens are credited at nominal amounts",
+      "severity": "high",
+      "location": "core/ALMCore.sol:167-190; core/ALMAdminExtension.sol:404-412",
+      "description": "The core transfers the requested token amounts with safeTransferFrom but never measures the balance increase. ALMCore.mint then credits amount0 and amount1 to poolTokens.buffer and mints shares as if the full amounts were received. The same nominal-credit assumption is made by seed, while asynchronous deposits record the requested assets after the vault has already transferred them.",
+      "impact": "With a fee-on-transfer pool token, the core receives less than the amount recorded in its buffer. The aLP supply is therefore undercollateralized and later solvency checks can permanently revert keeper plans, while users can receive less than their tracked entitlement. A fee-on-transfer token during seeding can also leave the core insolvent from initialization.",
+      "exploit_steps": [
+        "Use or register a pool whose token0 or token1 deducts a transfer fee while still returning success from transferFrom.",
+        "After initialization, approve the core and call ALMCore.mint for a positive share amount.",
+        "The core receives less than the requested payment, but ALMCore.mint applies the full requested amount to poolTokens.buffer and mints the full share amount.",
+        "Call a keeper plan, or otherwise reach State.checkSolvency; the tracked reserve is larger than the actual token balance and the operation reverts with AccountingMismatch.",
+        "Alternatively, seed with a fee-on-transfer token: seed records the nominal amount at ALMAdminExtension.sol:409 even though the core receives less."
+      ],
+      "lens": "external_calls#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Downward rebases of pool tokens make tracked reserves permanently insolvent",
+      "severity": "high",
+      "location": "core/libraries/state/PoolTokensLib.sol:148-155",
+      "description": "Pool token reserves are stored as fixed nominal uint128 ledger values and are compared directly against token.balanceOf(address(this)). There is no mechanism to adjust buffer, protocolFees, or escrowed after a token balance decreases through a negative rebase.",
+      "impact": "A negative rebase makes the core's tracked reserves exceed its actual balance. Keeper executions fail their mandatory solvency check, asynchronous deposits fail after the transfer and solvency check, and withdrawals or claims can revert when they attempt to transfer the nominal entitlement. For a permanently deflationary/rebasing token, affected user funds can be locked permanently.",
+      "exploit_steps": [
+        "Initialize a core whose token0 or token1 is an elastic-supply token and create tracked buffer or escrow reserves.",
+        "Trigger a negative rebase so the core's token balance falls below the corresponding tracked reserve.",
+        "Submit any keeper plan that reaches ALMKeeperExtension.execute's State.checkSolvency call, or submit an asynchronous deposit that reaches ALMCore.recordDepositRequest's solvency check.",
+        "The operation reverts because token.balanceOf(address(this)) is below getReserves(state.poolTokens).",
+        "Attempt to redeem or claim the affected asset; once the requested nominal amount exceeds the remaining balance, the safeTransfer also reverts, preventing recovery through normal exits."
+      ],
+      "lens": "external_calls#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Downward rebases of the reward token brick all share transfers and exits",
+      "severity": "high",
+      "location": "core/libraries/state/RewardsLib.sol:324-340; core/abstracts/mixins/RewardCheckpoint.sol:36-42",
+      "description": "RewardsLib.getRewardTotals treats rewards.lastRewardBalance as an exact balance floor and performs checked subtraction of the current reward-token balance minus that value. A checkpoint is executed before every aLP transfer, including minting and burning. If the reward token balance decreases without going through RewardsLib.pay, the subtraction underflows.",
+      "impact": "After a negative rebase of the reward token, ordinary aLP transfers, mints, burns, reward claims, and other checkpointed operations revert. Since the reward token is immutable for a core, this can permanently lock user share positions and prevent redemptions.",
+      "exploit_steps": [
+        "Accrue or claim a positive amount of the reward token and execute a checkpoint so rewards.lastRewardBalance becomes nonzero.",
+        "Trigger a negative rebase of the reward token, reducing the core's actual reward-token balance below rewards.lastRewardBalance.",
+        "Have any user call aLP transfer, mint, burn, or another operation that invokes RewardCheckpoint._beforeTokenTransfer.",
+        "The checkpoint calls RewardsLib.getRewardTotals and the checked subtraction at line 339 underflows; the entire operation reverts.",
+        "Repeat for redemption or claim paths: they remain unavailable until the token balance rises back above the stale lastRewardBalance, which a negative rebase may never permit."
+      ],
+      "lens": "external_calls#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Nominal inbound transfers over-credit core reserves for fee-on-transfer pool tokens",
+      "severity": "medium",
+      "location": "core/ALMCore.sol:167-175",
+      "description": "ALMCore.mint pulls `amount0 + amount0Desired` and `amount1 + amount1Desired` with `safeTransferFrom`, but never measures the balance actually received. It then credits the nominal `amount0` and `amount1` to `poolTokens.buffer`. SafeTransferLib only validates the call result; it does not account for transfer taxes. The same assumption exists during seeding at ALMAdminExtension.sol:404-410, while asynchronous deposits record the requested amount and only afterward check solvency at ALMCore.sol:375-383.",
+      "impact": "With a fee-on-transfer pool token, synchronous in-kind minting can issue shares against more tokens than the core received, making tracked reserves exceed actual balances and diluting existing holders. Subsequent keeper plans or asynchronous deposits can revert on solvency checks. Seeding with such a token can initialize an insolvent core, and asynchronous deposits using it are unusable because the transaction reverts after the nominal escrow is recorded.",
+      "exploit_steps": [
+        "Use or create a pool whose token0 charges a transfer fee, and seed the core with token0 and token1 while leaving no ranges open.",
+        "Approve the core and call `ALMCore.mint` for a valid share amount. The nominal token0 amount is pulled, but the token contract delivers less than that amount.",
+        "Observe that `poolTokens.buffer.amount0` is increased by the full nominal amount at ALMCore.sol:174, even though the core's token0 balance increased by less.",
+        "The mint succeeds because ALMCore.mint does not call `checkSolvency` after the transfer. The core now records reserves it cannot fully pay, and later plans or asynchronous deposits can revert on `checkSolvency`."
+      ],
+      "lens": "external_calls#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Nominal payout accounting does not protect users from transfer-taxed pool and reward tokens",
+      "severity": "medium",
+      "location": "core/ALMCore.sol:265-266, core/ALMCore.sol:507-512, core/libraries/state/RewardsLib.sol:124-129",
+      "description": "Burns and asynchronous redeem claims calculate and consume nominal amounts, then transfer those amounts with `safeTransfer`. For example, `QueueLib.claimRedeem` decreases escrow by the nominal payout at QueueLib.sol:391-393 before ALMCore transfers the same nominal amount at ALMCore.sol:511-512. `_payBurn` likewise reports the nominal amount at ALMCore.sol:265-268. Reward claims reduce `lastRewardBalance` by the nominal amount and then transfer it at RewardsLib.sol:126-129. No balance-delta or recipient-amount check exists.",
+      "impact": "A fee-on-transfer pool token causes a burn or asynchronous redeem claimant to receive less than the amount returned and consumed from their claim, with the shortfall transferred to the token's fee recipient or burned. A fee-on-transfer reward token similarly causes the user's reward balance to be reduced by the full nominal reward while the user receives less. The protocol's payout and escrow invariants therefore do not hold for accepted token addresses.",
+      "exploit_steps": [
+        "Configure a core with a deflationary pool token as the directly paid asset, or configure a deflationary reward token and accrue a user reward.",
+        "For the pool-token case, call `ALMCore.burn` or claim a settled asynchronous redeem through `ALMVaultAsync`; for the reward case, call `ALMCore.claimEmissions` for an account with owed rewards.",
+        "The core decreases its internal buffer or escrow, or decreases the reward account and `lastRewardBalance`, by the nominal amount.",
+        "The token transfer applies its fee, so the receiver obtains less than the amount consumed from accounting. The difference is not restored to the claimant or the corresponding ledger."
+      ],
+      "lens": "external_calls#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Downward rebases can permanently block accounting checkpoints and solvency-gated operations",
+      "severity": "medium",
+      "location": "core/libraries/state/RewardsLib.sol:324-340 and core/libraries/state/PoolTokensLib.sol:148-155",
+      "description": "The protocol treats stored reserve and reward balances as fixed quantities even when the underlying token balance can rebase. `PoolTokensLib.checkSolvency` rejects whenever the rebased balance is below tracked reserves. Independently, `RewardsLib.getRewardTotals` subtracts `state.rewards.lastRewardBalance` and, when applicable, pool-token reserves from the live balance without guarding against a lower balance. This subtraction is checked arithmetic and reverts on a downward rebase.",
+      "impact": "A downward rebase of a pool token makes keeper plans and asynchronous deposits fail their solvency checks, potentially preventing request settlement. A downward rebase of the reward token below `lastRewardBalance` causes every reward checkpoint, and therefore aLP transfers, mints, burns, and reward claims, to revert until the balance is restored. User funds and share operations can consequently be locked by an external token rebase.",
+      "exploit_steps": [
+        "Use a rebasing token as a pool token or as the configured reward token, and create tracked reserves or accrue a nonzero `lastRewardBalance`.",
+        "Trigger a negative rebase that reduces the core's live token balance below its tracked reserve or measured reward balance.",
+        "For a pool-token rebase, submit an asynchronous deposit or have a keeper execute a plan; `checkSolvency` at PoolTokensLib.sol:153-154 reverts.",
+        "For a reward-token rebase, call any aLP transfer or other operation that invokes `_checkpoint`; `RewardsLib.getRewardTotals` underflows while subtracting the stale balance at line 339 and reverts."
+      ],
+      "lens": "external_calls#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Protocol swap-fee changes are applied retroactively to staked-position fees",
+      "severity": "medium",
+      "location": "core/ALMAdminExtension.sol:240-254; core/libraries/state/RangesLib.sol:326-362; core/ALMCore.sol:295-334",
+      "description": "setProtocolFees snapshots fees at the old protocol fee before changing the configuration, but state.collectFees only collects fees from unstaked positions. Fees accrued by staked positions remain inside their NFTs. When those positions are later removed during burn or keeper maintenance, ALMCore._burn applies the current protocolSwapFeeBps to the entire collected fee amount. Consequently, increasing the protocol swap fee charges the new rate on fees earned before the fee change.",
+      "impact": "Users lose part of fees accrued before governance changed protocolSwapFeeBps. For example, changing the fee from 0 to 5000 bps causes 50% of previously accrued staked-position fees to be credited to protocolFees instead of being paid to share holders.",
+      "exploit_steps": [
+        "Seed the core and open and stake a range.",
+        "Set protocolSwapFeeBps to 0 and allow the staked position to accrue pool fees without unstaking it.",
+        "Have the admin call setProtocolFees with protocolSwapFeeBps set to 5000.",
+        "Burn shares or execute a keeper plan that decreases the staked position, causing RangesLib.decreaseStakedLiquidity to collect the accumulated fees.",
+        "Observe that ALMCore._burn calculates protocolFee0 and protocolFee1 using the new 5000 bps rate, despite the fees having accrued before the configuration change."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Total-cap setter accepts zero or a value below live supply and blocks all new deposits",
+      "severity": "medium",
+      "location": "core/ALMAdminExtension.sol:123-150; core/ALMCore.sol:145-149; core/ALMKeeperExtension.sol:770-774",
+      "description": "setTotalCap and lowerTotalCap write the new cap without requiring it to be nonzero or at least the current totalSupply. ALMCore.mint rejects any mint for which supplyBefore + shares exceeds the cap, and keeper settlement of every nonzero asynchronous deposit performs the same check before minting escrowed shares.",
+      "impact": "An admin can set totalCap to zero or below the current supply, making synchronous deposits and mints revert and preventing keepers from settling asynchronous deposits. Deposits may continue to be accepted into the pending queue, but they cannot be converted into shares until governance raises the cap again, creating a recoverable denial of service for entry and queued settlement.",
+      "exploit_steps": [
+        "Seed the core and let it reach a nonzero totalSupply.",
+        "Create a pending asynchronous deposit, or prepare a normal synchronous deposit.",
+        "Have the admin call setTotalCap(core, 0), or lowerTotalCap(core, valueLessThanCurrentSupply).",
+        "Call the synchronous vault deposit or mint; ALMCore.mint reverts at checkTotalCap.",
+        "Have a keeper clear and attempt to settle an asynchronous deposit; ALMKeeperExtension._settleDeposits reverts at checkTotalCap(totalSupply() + shares).",
+        "The affected requests remain pending until governance restores a sufficient cap, while pending users can only cancel rather than settle."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Per-user cap can be set to zero and disables ordinary share issuance and transfers",
+      "severity": "medium",
+      "location": "core/ALMAdminExtension.sol:77-104; core/libraries/state/ShareLib.sol:47-59; core/ALMCore.sol:145-149 and 99-112",
+      "description": "setPerUserCap writes any uint256 value, including zero, with no live-state or nonzero validation. ShareLib.checkPerUserCap is enforced on minting and on transfers to non-exempt recipients, and asynchronous deposit requests also invoke the check after recording the request.",
+      "impact": "Setting perUserCap to zero prevents every non-exempt account from receiving newly minted shares or transferred shares. New asynchronous deposits revert, and existing users cannot transfer shares to a recipient with a positive resulting balance. Only exempt accounts and exit paths remain usable until governance restores the cap.",
+      "exploit_steps": [
+        "Seed the core and ensure at least one non-exempt user holds aLP.",
+        "Have the admin call setPerUserCap(core, 0).",
+        "Attempt a synchronous mint to any non-exempt receiver; ALMCore.mint calls checkPerUserCap and reverts.",
+        "Attempt to transfer any positive amount to a non-exempt recipient; ALMCore.transfer or transferFrom reverts after the transfer logic reaches checkPerUserCap.",
+        "Attempt an asynchronous deposit for a nonzero amount; recordDepositRequest reaches checkPerUserCap and the whole transaction reverts."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Deviation configuration accepts unusable zero bands and arbitrarily long TWAP windows",
+      "severity": "medium",
+      "location": "core/ALMAdminExtension.sol:204-220; core/libraries/state/ConfigLib.sol:47-85",
+      "description": "setDeviation validates only that newTwapWindow is nonzero. It accepts zero maxSpotFromTwap, maxSpotFromTrusted, and maxTwapFromTrusted values, which require exact spot/TWAP equality, and accepts a TWAP window up to uint32.max without checking that the pool has observations covering it. ConfigLib then uses these values directly for all mint, vault quoting, and keeper-plan deviation checks.",
+      "impact": "With zero deviation bands, normal spot/TWAP differences make synchronous entry, synchronous single-asset exits, and keeper plans revert. With an excessively long TWAP window, pool.observe can revert because the pool lacks historical observations, producing the same denial of service. Pending asynchronous deposits cannot be settled while keeper plans fail and must be canceled or await governance correction.",
+      "exploit_steps": [
+        "Use a live pool whose current spot price differs from its TWAP.",
+        "Have the admin call setDeviation(core, nonzeroWindow, 0, 0, 0).",
+        "Attempt a synchronous deposit or mint; ALMCore.mint or the vault quote path fails its TWAP/deviation check.",
+        "Attempt a synchronous vault redemption or withdrawal; ALMCoreViewLogic.quotable rejects the non-exact spot price.",
+        "Attempt to execute a keeper plan; ConfigLib.checkTrustedDeviation rejects any trusted price unless both spot and TWAP exactly equal it.",
+        "Alternatively, have the admin set newTwapWindow to a value larger than the pool's retained observation history and observe that MetadexOracle.consult causes quoting, minting, and keeper execution to revert."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Zero max-swap-cost configuration disables nontrivial single-asset vault operations",
+      "severity": "medium",
+      "location": "core/ALMAdminExtension.sol:160-174; vaults/types/Snapshot.sol:104-114; vaults/ALMVaultSync.sol:210-230 and 382-394",
+      "description": "setPlanLimits accepts maxSwapCostBps == 0. SnapshotLib.getSwapCostLimit then constructs a price band with zero deviation after subtracting the pool fee, so the swap limit equals the current spot price. Any nonzero vault swap must move the pool price beyond that limit, causing the bounded entry or exit swap to fail.",
+      "impact": "Setting maxSwapCostBps to zero makes ordinary deposits, mints, redemptions, and withdrawals through the single-asset synchronous vault revert whenever they require swapping between pool tokens. Users can only use in-kind core paths or wait for governance to restore a positive limit.",
+      "exploit_steps": [
+        "Use a seeded core whose holdings and ranges require a token conversion for a single-asset deposit or withdrawal.",
+        "Have the admin call setPlanLimits(core, existingShortfall, 0, existingInterval).",
+        "Call the synchronous vault deposit or mint; _swapAndMint clamps the swap price limit to the current spot price and the pool rejects the nonzero swap.",
+        "Call the synchronous vault redeem or withdraw; _burnAndSwap computes the same spot-only limit and the required sale reverts or returns insufficient output.",
+        "The operations remain unavailable until maxSwapCostBps is increased."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Protocol fee recipient can be set to an async vault, permanently locking fees",
+      "severity": "medium",
+      "location": "factory/ALMFactory.sol:177-184; core/ALMAdminExtension.sol:229-256, 265-289; vaults/ALMVaultAsync.sol:23-404",
+      "description": "Both core creation and later fee-recipient updates only reject the zero address and the core itself. They do not reject the core's asynchronous vaults or other protocol contracts without token-recovery functionality. `payProtocolFees()` transfers pool-token and reward-token protocol fees directly to `state.config.feeRecipient`. `ALMVaultAsync` has no sweep or rescue function, unlike `ALMVaultSync.sweep()`, so tokens transferred to an async vault cannot be recovered or claimed from that vault.",
+      "impact": "If governance configures an async vault as the fee recipient, all subsequently paid protocol fees sent there are permanently stranded. This can affect both pool tokens and the reward token when the reward token is one of the pool tokens or is otherwise paid by `payProtocolFees()`.",
+      "exploit_steps": [
+        "Determine the deterministic address of `ASYNC_VAULT0` or `ASYNC_VAULT1` for a live core.",
+        "The factory admin calls `ALMFactory.setProtocolFees(core, emissionFee, swapFee, asyncVaultAddress)`, or the steward creates a core with that address as `feeRecipient`; both paths pass the existing recipient checks.",
+        "Accrue protocol fees through pool-fee collection, gauge emissions, or existing fee ledgers.",
+        "Any caller invokes `ALMCore.payProtocolFees()`.",
+        "The core transfers the protocol fee balances to the async vault address, where no function exists to transfer those unsolicited balances out."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "setDeviation accepts zero bands and out-of-history TWAP windows that can disable live operations",
+      "severity": "medium",
+      "location": "core/ALMAdminExtension.sol:204-220; core/libraries/state/ConfigLib.sol:59-85; core/libraries/logic/ALMCoreViewLogic.sol:744-760; core/ALMCore.sol:150-154; core/ALMKeeperExtension.sol:99-101",
+      "description": "`setDeviation()` validates only that `newTwapWindow` is nonzero. The three deviation bands may be set to zero, and the TWAP window is not checked against the pool's available observation history. With zero bands, `CLMath.getBand()` produces an exact-price interval. If the spot price differs from the TWAP, `quotable()` becomes false, synchronous vault entries and exits are blocked, and `ALMCore.mint()` reverts with `PriceDeviation`. Setting both trusted bands to zero also makes keeper execution impossible unless spot, TWAP, and the supplied trusted price are exactly equal. Separately, setting a nonzero window older than the pool's oldest observation causes `MetadexOracle.consult()`/`pool.observe()` to revert, which propagates through sync accounting, mint checks, keeper plans, and queue settlement.",
+      "impact": "A reachable admin configuration can deny synchronous deposits, mints, redemptions, withdrawals, keeper rebalancing, and asynchronous settlement for a live core. Pending requests may remain unsettled until governance restores a usable configuration.",
+      "exploit_steps": [
+        "On a live core whose spot price differs from its TWAP, the factory admin calls `setDeviation(core, nonzeroWindow, 0, 0, 0)`.",
+        "A user calls a synchronous vault's `maxDeposit`, `maxRedeem`, `deposit`, or `redeem`; the quotability check or core TWAP check rejects the operation because the exact zero-width band does not contain both prices.",
+        "A keeper attempts `ALMCore.execute()`; `checkTrustedDeviation()` requires the spot and TWAP to equal the trusted price when the trusted bands are zero, so the plan reverts.",
+        "Alternatively, the admin sets `newTwapWindow` to a duration older than the pool's oldest observation. Subsequent calls to `MetadexOracle.consult()` revert, disabling the same operational paths."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Plan limits can be configured so swaps or all keeper plans are unavailable",
+      "severity": "medium",
+      "location": "core/ALMAdminExtension.sol:160-174; core/ALMKeeperExtension.sol:590-600; vaults/types/Snapshot.sol:104-114; vaults/ALMVaultSync.sol:382-394",
+      "description": "`setPlanLimits()` permits `maxSwapCostBps == 0`, `maxShortfallBps == 0`, and an arbitrary `minPlanInterval` up to `uint32.max`. With `maxSwapCostBps == 0`, keeper swaps must return at least the spot-price value of their input, which is impossible for any positive-fee pool because the output is reduced by the pool fee. Synchronous bounded swaps also receive an exact spot-price limit when the configured swap-cost band is zero, so operations that need to swap the opposite pool token revert. If `minPlanInterval` is set to `type(uint32).max` after a recent plan, every subsequent keeper execution reverts with `PlanTooSoon` for roughly 136 years.",
+      "impact": "A live core can lose its ability to execute required rebalancing swaps and single-asset vault exits, or can have all keeper plans\u2014including asynchronous request settlement and position maintenance\u2014denied for an effectively permanent period. This strands pending request liquidity until governance restores the limits.",
+      "exploit_steps": [
+        "The factory admin calls `setPlanLimits(core, existingShortfall, 0, existingInterval)` on a core whose pool charges a nonzero swap fee.",
+        "A keeper submits a plan containing `SWAP_VIA_POOL` or `SWAP_VIA_ROUTER`; `_applySwap()` compares the output with the full spot-price value and reverts with `MaxSwapCostExceeded`.",
+        "A user attempts a synchronous deposit, mint, redemption, or withdrawal that requires swapping one pool token into the other; the zero-cost swap limit prevents the swap and the vault operation reverts.",
+        "Alternatively, after a successful plan, the admin calls `setPlanLimits(core, existingShortfall, existingSwapCost, type(uint32).max)`.",
+        "The next keeper calls `execute()` and fails the `lastPlanAt + minPlanInterval` check, preventing all keeper plans and asynchronous settlement until the interval expires or governance changes the setting."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Anyone can permanently occupy the mint cap with shares sent to the core",
+      "severity": "medium",
+      "location": "core/ALMCore.sol:137-149",
+      "description": "ALMCore.mint() accepts any nonzero receiver and checks the per-user cap with state.checkPerUserCap(receiver, balanceOf(receiver) + shares). ShareLib.isCapExempt() explicitly exempts address(this), so minting directly to the core bypasses the per-user cap. There is no check preventing receiver == address(this). The core-held shares are not associated with any asynchronous claimable balance and cannot be redeemed by the attacker, but they remain included in totalSupply forever. This also contradicts ALMCoreViewLogic.maxMint(), which explicitly returns zero when receiver == address(core), indicating that direct core mints are not intended.",
+      "impact": "An attacker willing to provide the required pool-token payment can mint the remaining total-cap shares to the core itself. The core's balance then permanently occupies that supply capacity, causing synchronous mints and asynchronous deposit settlements to revert once the cap is reached. Existing holders can only partially restore capacity by burning their own shares; the attacker's core-held shares remain locked and cannot be burned through the public user or vault paths.",
+      "exploit_steps": [
+        "Wait until the core has been seeded and its total cap is configured.",
+        "Read totalSupply() and calculate a share amount that brings supply close to Config.totalCap.",
+        "Approve TOKEN0 and TOKEN1 to the core and call ALMCore.mint(shares, address(core)) directly.",
+        "The mint succeeds because receiver is nonzero, totalSupply remains within totalCap, and ShareLib.checkPerUserCap() skips address(core) as exempt.",
+        "Repeat with the remaining capacity, or mint the entire remaining amount in one transaction.",
+        "Further synchronous mints return zero capacity or revert, and keeper settlement of deposits reverts at ALMKeeperExtension._settleDeposits() when its total-cap check sees no remaining room."
+      ],
+      "lens": "adversarial#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Approved keepers can monopolize execution with empty plans",
+      "severity": "medium",
+      "location": "core/ALMKeeperExtension.sol:72-146",
+      "description": "execute() does not require commands.length to be nonzero. An approved keeper can submit an empty plan with matching empty inputs. The function still passes all checks, updates config.lastPlanAt at line 103, collects fees, and writes a new Share.lastExchangeRate at line 146, even though no liquidity, swap, or request-settlement command was executed.",
+      "impact": "A malicious approved keeper can front-run legitimate keeper plans and reset lastPlanAt every minPlanInterval, causing all other keepers to revert with PlanTooSoon and delaying asynchronous settlements and liquidity management indefinitely until governance removes the keeper. The same empty-plan path also lets the keeper repeatedly rewrite the asynchronous deposit pricing reference to any trusted price within the configured deviation bands, potentially inflating pending-share reservations and causing otherwise valid deposits to hit the per-user cap.",
+      "exploit_steps": [
+        "Obtain keeper approval for an attacker-controlled address through ALMFactory.addKeeper().",
+        "Choose a trustedSqrtPriceX96 that satisfies the core's current spot and TWAP deviation checks.",
+        "Call ALMCore.execute() with commands = bytes(\"\") and inputs = new bytes[](0).",
+        "The delegated execute() accepts the empty plan, updates config.lastPlanAt, and stores a new last exchange rate despite performing no operational command.",
+        "Repeat the call once minPlanInterval has elapsed, or front-run every legitimate keeper plan with the empty call.",
+        "Observe that legitimate keeper executions revert with PlanTooSoon, leaving request settlement and rebalancing unavailable until the attacker keeper is removed."
+      ],
+      "lens": "adversarial#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Protocol fee changes are applied retroactively to fees accrued by staked positions",
+      "severity": "medium",
+      "location": "core/ALMAdminExtension.sol:240-254 (setProtocolFees); core/libraries/state/RangesLib.sol:326-362 (collectFees); core/ALMCore.sol:302-335 (_burn)",
+      "description": "setProtocolFees attempts to crystallize fees under the old protocolSwapFeeBps by calling state.collectFees(), but RangesLib.collectFees only collects fees from unstaked positions and explicitly skips fee collection when unstakedLiquidity == 0. Fees accrued by staked sides therefore remain inside the position and are later processed by ALMCore._burn using the then-current state.config.protocolSwapFeeBps. The code silently assumes all fees affected by the configuration change were collected, although staked-position fees were not.",
+      "impact": "Fees accrued before a protocol fee change are split using the new fee rate when the staked position is later decreased or burned. Increasing the fee retroactively transfers additional value from existing LP holders to the protocol; decreasing it causes protocol fee leakage. Either outcome violates the intended fee snapshot at the time of fee accrual/configuration change.",
+      "exploit_steps": [
+        "Seed a core and have a keeper create and fully stake a range, leaving no unstaked liquidity for that range.",
+        "Allow swaps to accrue fees to the staked position while protocolSwapFeeBps is set to the old value.",
+        "Have the authorized admin call setProtocolFees with a different protocolSwapFeeBps. The collectFees call does not collect the staked position's fees because unstakedLiquidity is zero.",
+        "Later burn shares or execute a keeper decrease/unstake that collects the previously accrued staked-position fees.",
+        "Observe that ALMCore._burn calculates protocolFee0 and protocolFee1 using the new protocolSwapFeeBps, despite the fees having accrued before the change."
+      ],
+      "lens": "temporal_staleness#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Async deposit cap accounting can be bypassed after a favorable price move",
+      "severity": "medium",
+      "location": "core/ALMCore.sol:368-383 (recordDepositRequest); core/libraries/state/ShareLib.sol:99-121 (getPendingShares); core/ALMKeeperExtension.sol:766-781 (_settleDeposits); core/libraries/state/QueueLib.sol:295-310 and core/ALMCore.sol:475-530 (deposit claim path)",
+      "description": "At request time, recordDepositRequest reserves per-user capacity using an estimated pendingShares amount from ShareLib.getPendingShares(), based on the current spot price and the last stored exchange rate. Settlement later calculates the actual shares from the keeper plan's live trusted-price valuation, which can be higher after the market moves. No per-user-cap check is performed when the epoch is settled or when pendingShares is replaced by the actual claimable shares. During claimDeposit, creditDeposit subtracts the old estimated pendingShares and adds the actual shares, while _transferFromEscrow deliberately skips checkPerUserCap when receiver == controller; the internal _transfer also bypasses ALMCore's external transfer cap check.",
+      "impact": "A controller can deposit an amount that fits below perUserCap according to the stale request-time estimate, then receive more actual aLP than the cap after a favorable price move. This breaks the invariant that wallet balance plus pending and claimable shares cannot exceed perUserCap, allowing the configured anti-concentration limit to be bypassed.",
+      "exploit_steps": [
+        "Use a core whose holdings are primarily token1 and whose stored last exchange rate is based on price P0; choose a token0 async vault and a controller with no existing shares.",
+        "Submit a token0 deposit whose request-time getPendingShares estimate is just below the controller's remaining per-user cap. recordDepositRequest accepts it and records that estimate as pendingShares.",
+        "Before a keeper settles the pending epoch, cause the pool price to rise from P0 to P1. The deposited token0 is then worth more in token1, while the token1-heavy existing core value changes little.",
+        "Have an approved keeper clear and settle the deposit epoch. _settleDeposits mints the actual shares using the higher live valuation and does not revalidate the controller's per-user cap.",
+        "Call the async vault's deposit claim for the controller itself. creditDeposit replaces the estimated pending shares with the larger actual claimable amount, and _transferFromEscrow skips the cap check because receiver == controller.",
+        "The controller ends with a share balance exceeding perUserCap."
+      ],
+      "lens": "temporal_staleness#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Penalty-window reward accounting is skipped when cached windowEnd is zero",
+      "severity": "medium",
+      "location": "core/libraries/state/RewardsLib.sol:275-294",
+      "description": "RewardsLib.getRewardPerShare() only calls EmissionsLogic.getHiddenEmissions() when state.config.windowEnd != 0. However, windowEnd is merely a cached value populated when a range is staked or during a prior checkpoint. If the cached value is zero and the gauge factory later changes its effective penalty configuration to enable a penalty window for an already-staked range, the function does not inspect the current penalty configuration or stakedBlock and treats the range's hidden emissions as immediately distributable. The live penalty configuration is read elsewhere by EmissionsLogic.getHiddenEmissions() and RangesLib.claimableTokenIds(), demonstrating that the configuration can change independently of the cached windowEnd.",
+      "impact": "Emissions accrued during the newly enabled penalty window are credited to aLP holders before the window expires. A holder can crystallize those rewards through a transfer and later claim them, bypassing the intended penalty-window withholding and causing incorrect reward allocation.",
+      "exploit_steps": [
+        "Stake a range while the gauge factory's effective penaltyRate is zero (or minStakeBlocks is zero), and cause a reward checkpoint after any prior window has ended so state.config.windowEnd becomes zero.",
+        "Have the gauge factory governance update the gauge's effective penalty configuration to a nonzero penaltyRate and minStakeBlocks while the existing range's stakedBlock is still inside the newly configured window.",
+        "Before the new window expires, transfer aLP shares or perform another state-changing share interaction. RewardCheckpoint invokes RewardsLib.checkpoint(), whose getRewardPerShare() skips getHiddenEmissions() because the cached windowEnd is zero.",
+        "The checkpoint credits the holder's share of the range's emissions as ordinary rewards even though EmissionsLogic.isPenaltyWindowOpen() would return true under the current gauge configuration.",
+        "After the penalty window expires and the gauge emissions become claimable, claim the previously crystallized rewards."
+      ],
+      "lens": "temporal_staleness#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Asynchronous settlements permanently accept requests that round to zero output",
+      "severity": "medium",
+      "location": "core/types/PlanCache.sol:323-325 and core/ALMKeeperExtension.sol:746-779",
+      "description": "Settlement uses floor division for both asynchronous deposit shares and redeem assets: `shares0/1 = depositAssets.fullMulDiv(supplyBefore, valueUp)` and `assets0/1 = redeemShares.fullMulDiv(value, supplyBefore)`. There is no check that a positive request receives a nonzero output. The keeper then settles the epoch, moves deposit assets from escrow into the buffer or burns redeem shares, even when the calculated output is zero.",
+      "impact": "A positive asynchronous deposit can be irreversibly accepted while minting zero aLP, and a positive asynchronous redeem can burn shares while paying zero assets. Once the epoch is cleared and settled, the request can no longer be cancelled and the user cannot recover the input.",
+      "exploit_steps": [
+        "Seed or configure a core so that the existing value is greater than the aLP supply in the settlement units, for example `valueUp > supplyBefore`.",
+        "Submit a positive asynchronous deposit of one raw asset unit. The keeper clears it and includes a `SETTLE_REQUESTS` command; `depositAssets.fullMulDiv(supplyBefore, valueUp)` evaluates to zero.",
+        "The settlement moves the deposited asset into the core buffer and records an epoch output of zero shares. Claiming the settled deposit returns zero aLP and cancellation is no longer allowed.",
+        "Alternatively, submit a positive asynchronous redeem whose value is less than one raw unit of the vault asset. Settlement burns the escrowed shares and `redeemShares.fullMulDiv(value, supplyBefore)` evaluates to zero, leaving the user with no claimable assets."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Low raw prices create a minimum-price wall for token1-side synchronous mints",
+      "severity": "medium",
+      "location": "vaults/libraries/math/MintOptimizationMath.sol:181-185 and shared/libraries/math/CLMath.sol:160-175",
+      "description": "For a token1 vault mint (`zeroForOne == false`), `MintOptimizationMath.maxMint` computes `priceX96 = floor(sqrtPriceX96^2 / 2^96)` and returns zero whenever `priceX96 == 0`. At the same low-price boundary, `CLMath.getAmount0ForLiquidityRoundingUp` reverts when `floor(sqrtPriceAX96 * sqrtPriceBX96 / 2^96) == 0`. These checks impose a raw-unit price floor even though the pool's sqrt price remains within the valid TickMath range.",
+      "impact": "At valid but sufficiently low pool prices, the token1 vault reports that no shares can be minted and synchronous mint/deposit calculations can revert for ranges whose token0 amount is required. This can deny otherwise valid entry into the core until the pool price moves away from the boundary; the wall is caused by integer precision rather than a configured risk limit.",
+      "exploit_steps": [
+        "Use a valid pool whose spot and TWAP sqrt prices are below `2^48`, so `floor(sqrtPriceX96^2 / 2^96) == 0`, while remaining within the pool's valid TickMath range and the core's deviation bands.",
+        "Ensure the core has a range at or above the current price, so a mint requires a positive token0 amount and `getAmount0ForLiquidityRoundingUp` is reached.",
+        "Call the token1 synchronous vault's `maxMint`; `MintOptimizationMath.maxMint` returns zero because `priceX96 == 0`.",
+        "Attempt a synchronous mint or preview for a positive share amount. The mint amount calculation reaches `CLMath.getAmount0ForLiquidityRoundingUp`, observes `intermediate == 0`, and reverts with `NoLiquidityForToken0`."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Async deposit records cannot represent the configured uint128 share-cap range",
+      "severity": "medium",
+      "location": "core/libraries/state/QueueLib.sol:408-424",
+      "description": "The protocol allows totalCap, perUserCap, and pending share amounts to use uint128-sized values, but each controller record stores pendingShares as uint96. QueueLib.record unconditionally executes SafeCastLib.toUint96(record_.pendingShares + pendingShares). A valid configuration and deposit can therefore exceed the record's uint96 representation even though it remains within the configured uint128 caps.",
+      "impact": "Asynchronous deposits revert for affected controllers, preventing users from entering the asynchronous vault and potentially blocking deposits for the core if its exchange rate makes ordinary deposits reserve more than 2^96 shares. The failure is not validated when caps or exchange rates are configured.",
+      "exploit_steps": [
+        "Configure totalCap and perUserCap above type(uint96).max, which is permitted by ALMAdminExtension._setTotalCap and _setPerUserCap because they only cast to uint128.",
+        "Seed the core with a supply above type(uint96).max and a sufficiently small token value so that ShareLib.getPendingShares for a nonzero deposit is greater than type(uint96).max.",
+        "Call ALMVaultAsync.requestDeposit with a nonzero asset amount.",
+        "The vault transfers the assets to the core, but ALMCore.recordDepositRequest reverts at QueueLib.record's SafeCastLib.toUint96 conversion, so the asynchronous deposit path is unusable for that valid configuration."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Penalty-window expiry truncation can disable hidden-emission accounting",
+      "severity": "medium",
+      "location": "core/libraries/logic/EmissionsLogic.sol:133-141 and core/libraries/state/RangesLib.sol:297-304",
+      "description": "Penalty-window end values are calculated as uint256 values but stored in the uint48 Config.windowEnd using uint48(windowEnd). If stakedBlock + config.minStakeBlocks is exactly a multiple of 2^48, the stored value becomes zero. RewardsLib.getRewardPerShare treats windowEnd == 0 as meaning that no penalty window can be open and skips EmissionsLogic.getHiddenEmissions, even though isPenaltyWindowOpen still evaluates the original uint256 expiry as active.",
+      "impact": "While the gauge still considers the staked position inside its penalty window, reward accounting can include emissions that should remain hidden or pre-credited. This breaks the reward-per-share and penalty-window invariants and can misallocate emissions between holders and the protocol.",
+      "exploit_steps": [
+        "Use a gauge penalty configuration with a minStakeBlocks value such that, for a stake at block b, b + minStakeBlocks == 2^48 (or another exact multiple of 2^48). The gauge interface exposes minStakeBlocks as uint256 and the factory does not constrain it.",
+        "Execute a keeper plan that stakes a range. RangesLib.stake computes the expiry as a uint256 and stores uint48(2^48), which is zero in Config.windowEnd.",
+        "At a subsequent interaction, RewardsLib.getRewardPerShare sees windowEnd == 0 and skips getHiddenEmissions.",
+        "The reward total can nevertheless include gauge.earned for the still-penalized staked token, causing those emissions to be treated as normally distributable instead of remaining hidden."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Keeper plans permanently fail once block timestamps exceed uint32",
+      "severity": "medium",
+      "location": "core/ALMKeeperExtension.sol:102-104",
+      "description": "Every keeper execution stores block.timestamp in Config.lastPlanAt using SafeCastLib.toUint32(block.timestamp). The cast succeeds through timestamp 2^32-1 but reverts at timestamp 2^32 and thereafter. No alternative timestamp representation or recovery path exists.",
+      "impact": "All keeper plans permanently revert after the uint32 timestamp boundary. Liquidity rebalancing, swaps, asynchronous queue clearing, and settlement stop functioning, leaving future requests pending and preventing normal core maintenance.",
+      "exploit_steps": [
+        "Advance the chain timestamp to 2^32 seconds since the Unix epoch or later.",
+        "Have an otherwise authorized keeper call ALMCore.execute with any valid plan and trusted price.",
+        "Execution reaches ALMKeeperExtension.execute and reverts at SafeCastLib.toUint32(block.timestamp).",
+        "Repeat with any plan; every execution continues to revert, so asynchronous requests cannot be cleared or settled and liquidity-management plans cannot run."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "",
+      "poc": null
+    }
+  ]
+}

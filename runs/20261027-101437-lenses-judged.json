@@ -1,0 +1,803 @@
+{
+  "_meta": {
+    "target": "/home/tigefrake/Documents/Web3/Contests/Cantina/v4lend/src/hook",
+    "codebase_chars": 411759,
+    "mode": "lenses-judged",
+    "model": "openai/gpt-5.6-luna"
+  },
+  "findings": [
+    {
+      "title": "Position migration resets protocol-fee time accounting",
+      "severity": "medium",
+      "location": "RevertHookMigrationActions.sol:_migratePositionState; RevertHookActionBase.sol:_copyPositionConfig",
+      "description": "Both remint migration paths move configuration, swap protection, and pending protocol fees, but never migrate PositionState.lastCollect, accumulatedActiveTime, or the prior collection checkpoint. The replacement is a fresh token ID whose lastCollect is zero. On the first subsequent liquidity-fee collection, _accrueProtocolFee computes feeTime as zero when lastCollect == 0 and returns no protocol fee, even though the replacement position has been active and the old position had already established fee-accounting state. The old token's active-time state is stranded when _disablePosition is called.",
+      "impact": "Every migrated position can avoid the time-weighted LP protocol fee on its first post-migration fee collection. An owner can repeatedly remint or auto-range a position and obtain a fee-free collection window, causing permanent protocol-fee under-collection.",
+      "exploit_steps": [
+        "Configure and activate a position with a mode that permits remint migration, and perform at least one fee collection so the old token's lastCollect is nonzero.",
+        "Trigger AUTO_RANGE or perform an authorized tagged remint migration, causing _migratePositionState or _migrateRemintedPosition to move the automation to a new token ID.",
+        "Allow the replacement position to accrue LP fees.",
+        "Call autoCollect or remove liquidity on the replacement. Its new PositionState.lastCollect is zero, so _accrueProtocolFee charges no LP protocol fee for this collection.",
+        "Repeat the remint process to obtain another first-collection exemption."
+      ],
+      "lens": "accounting#1",
+      "judge_note": "1 pass(es): accounting#1. Condition: A configured position is migrated to a replacement token. Migration copies configuration and pending fees but not the source PositionState timing fields. The replacement therefore retains lastCollect == 0 and its first post-migration collection can charge no time-weighted LP protocol fee while the old active-time state is stranded.",
+      "poc": null
+    },
+    {
+      "title": "Nearest-trigger selection wraps negative distance and chooses the wrong side",
+      "severity": "medium",
+      "location": "RevertHookLookupBase.sol:82-87 (_checkTriggerConditions)",
+      "description": "When both lower and upper triggers are satisfied, the lower distance is calculated as `uint256(int256(lowerTrigger) - int256(currentTickLower))`. Because a satisfied lower trigger is less than or equal to the current tick, this value is negative and wraps to a near-maximum uint256 instead of being converted to an absolute distance. The comparison therefore almost always selects the upper trigger, even when the lower trigger is materially closer.",
+      "impact": "Immediate execution and migration validation can select the wrong trigger direction. Depending on the configured modes, the hook may execute an auto-exit, range change, leverage adjustment, or lending action for the farther side, causing swaps and position changes at the wrong price direction and potentially imposing avoidable trading loss.",
+      "exploit_steps": [
+        "Configure a position with trigger-based automation whose lower and upper trigger conditions can overlap, such as a lower trigger at tick 100 and an upper trigger at tick -200; the configuration path does not reject overlapping absolute triggers.",
+        "Place the pool at tick 0 so both `currentTickLower <= lowerTrigger` and `currentTickLower >= upperTrigger` are true.",
+        "Invoke `setPositionConfig` or otherwise reach immediate trigger evaluation.",
+        "The lower distance becomes `uint256(-100)`, while the upper distance is 200, so the wrapped lower distance is larger and the code returns the upper trigger instead of the nearer lower trigger.",
+        "The selected upper-side action is consumed and dispatched, although the lower-side action was the nearer satisfied trigger."
+      ],
+      "lens": "accounting#2",
+      "judge_note": "1 pass(es): accounting#2. Condition: Both lower and upper triggers are satisfied during immediate trigger evaluation. The lower distance subtracts the current tick from a lower trigger even though that result is negative, causing uint256 wraparound and usually selecting the upper trigger regardless of proximity. This can dispatch automation in the wrong direction and cause avoidable swaps or position changes.",
+      "poc": null
+    },
+    {
+      "title": "Vault migration overwrites replacement configuration without clearing replacement accounting state",
+      "severity": "medium",
+      "location": "RevertHookMigrationActions.sol:110-138 and 260-347 (migrateVaultPosition and _migratePositionState)",
+      "description": "`migrateVaultPosition` verifies ownership and transform-token relationships but does not require the replacement token to be blank. `_migratePositionState` then overwrites `_positionConfigs[newTokenId]`, overwrites swap protection, merges pending protocol fees, and adds new trigger nodes without clearing the replacement's existing `PositionState`, pending triggers, or auto-lend custody state. In particular, `_positionStates[newTokenId].autoLendShares`, `autoLendAmount`, `autoLendVault`, active-time fields, and the corresponding `_custodiedShares` total are retained while the old token's configuration is copied over them.",
+      "impact": "A migration onto a previously configured or auto-lent replacement produces mismatched token-ID accounting: the replacement can carry lending shares and custody totals belonging to its prior state while operating under the old position's configuration, and old and new trigger registrations can coexist. Subsequent withdrawals, force exits, protocol-fee settlement, or automation can redeem or settle against the wrong state and can leave shares, fee obligations, or trigger registrations stranded.",
+      "exploit_steps": [
+        "Have a registered vault hold two position NFTs with the same vault-side owner, with the prospective replacement NFT already carrying automation state or auto-lend shares.",
+        "Start a vault transform for the old token that results in the existing NFT being supplied as `newTokenId`, and call `migrateVaultPosition(oldTokenId, newTokenId)` during the transform.",
+        "The migration checks only that both NFTs are held by the vault and that the transform IDs and vault-side owners match; it does not reject the nonblank replacement.",
+        "`_migratePositionState` copies the old configuration to the replacement, adds the old pending protocol fees, and adds the old triggers, but leaves the replacement's prior `PositionState`, custody shares, and prior trigger nodes in storage.",
+        "Trigger a later auto-lend withdrawal, force exit, protocol-fee settlement, or automation walk on the replacement; the operation uses the mixed old/new accounting state and can settle or redeem value under an unrelated configuration."
+      ],
+      "lens": "accounting#2",
+      "judge_note": "1 pass(es): accounting#2. Condition: A vault migration targets a replacement token that already has hook state, triggers, or auto-lend custody. migrateVaultPosition does not require the replacement to be blank, while _migratePositionState overwrites configuration and merges fees without clearing the replacement's PositionState, triggers, auto-lend fields, or custody accounting. The replacement can therefore operate with token-ID state belonging to a prior position.",
+      "poc": null
+    },
+    {
+      "title": "Failed auto-lend deposits permanently lose the fired-side trigger",
+      "severity": "medium",
+      "location": "RevertHookAutoLendActions.sol:_restoreAutoLendPosition (lines 515-545)",
+      "description": "The swap-time trigger node is popped before autoLendDeposit executes. When the ERC4626 deposit reverts or returns zero shares, _restoreAutoLendPosition successfully restores liquidity but calls _removeAutoLendDepositTrigger(tokenId, poolKey, positionInfo, isUpperTrigger) and never re-adds the position's deposit triggers. The trigger on the fired side has already been popped, so this removal is a no-op; the opposite-side trigger remains, but the fired-side trigger is permanently absent while the position remains activated and configured for AUTO_LEND.",
+      "impact": "After one failed or zero-share lending deposit, the position no longer responds to future out-of-range crossings on the failed side. Its liquidity can remain outside the range indefinitely instead of being deposited into the lending vault, causing loss of expected lending yield and breaking the AUTO_LEND lifecycle.",
+      "exploit_steps": [
+        "Configure a position with AUTO_LEND and valid lending vaults, leaving the position activated with both deposit-side triggers registered.",
+        "Move the pool price across one deposit trigger so the trigger node is popped and autoLendDeposit is dispatched.",
+        "Cause the configured ERC4626 vault's deposit call to revert or return zero shares, for example through a temporary vault failure or a zero-share rounding condition.",
+        "Allow the restoration path to restore the position's liquidity successfully.",
+        "Observe that the fired-side trigger was not reinserted; later crossings of that side no longer invoke autoLendDeposit."
+      ],
+      "lens": "lifecycle#1",
+      "judge_note": "1 pass(es): lifecycle#1. Condition: An auto-lend deposit reverts or returns zero shares after its trigger has been popped. Restoration removes the already-popped fired-side node but does not re-add it, leaving the position without that side's deposit trigger. Future crossings on the failed side therefore no longer invoke auto-lend.",
+      "poc": null
+    },
+    {
+      "title": "Remint migration arms automation below the minimum position-value gate",
+      "severity": "medium",
+      "location": "RevertHookActionBase.sol:_copyPositionConfig (lines 134-146), called by RevertHookAutoLendActions._processLendWithdraw (lines 436-450)",
+      "description": "_copyPositionConfig copies the old configuration, sets lastActivated, and unconditionally calls _addPositionTriggers without checking _minPositionValueNative. The normal configuration path and the vault migration path enforce the minimum-value gate, but the auto-lend withdrawal remint path calls _migrateRemintedPosition, which uses _copyPositionConfig and bypasses that validation.",
+      "impact": "If an auto-lend vault suffers a loss and withdrawal/reentry produces a replacement position that has nonzero liquidity but value below the configured minimum, the replacement is nevertheless activated and trigger-armed. This violates the position lifecycle invariant and can leave dust positions exposed to repeated permissionless automation attempts and trigger processing until the owner manually disables them.",
+      "exploit_steps": [
+        "Configure a position above the minimum value with AUTO_LEND and let it deposit one side into the configured ERC4626 vault.",
+        "Cause the lending vault's share price to fall so redemption returns a small but nonzero amount that can still mint liquidity below _minPositionValueNative.",
+        "Trigger autoLendWithdraw.",
+        "Observe that _processLendWithdraw mints a replacement and calls _migrateRemintedPosition.",
+        "Observe that _copyPositionConfig installs the old nonempty configuration and triggers without checking the replacement's value, leaving the below-minimum position activated."
+      ],
+      "lens": "lifecycle#1",
+      "judge_note": "1 pass(es): lifecycle#1. Condition: An auto-lend withdrawal remints or restores a position whose value is below the configured minimum. The auto-lend withdrawal paths call _copyPositionConfig or _addPositionTriggers without applying the minimum-value gate used by normal configuration and migration. Below-minimum positions can consequently remain activated and repeatedly exposed to permissionless automation.",
+      "poc": null
+    },
+    {
+      "title": "Failed auto-lend restoration leaves a disabled position's opposite trigger orphaned",
+      "severity": "medium",
+      "location": "RevertHookAutoLendActions.sol:515-545",
+      "description": "When auto-lend deposit restoration fails, `_restoreAutoLendPosition` calls `_disablePosition(tokenId)` but does not remove the position's remaining deposit trigger. The trigger that fired was already popped by `_afterSwap`, while the opposite-side trigger remains in the linked list. `_disablePosition` only clears the configuration and deactivates the position; it does not remove trigger nodes. Consequently, a disabled position remains reachable from a trigger list and is later dispatched with `MODE_NONE`.",
+      "impact": "Dead trigger nodes consume the bounded `_MAX_EXECUTIONS_PER_SWAP` execution budget. An attacker can accumulate many such disabled positions, causing subsequent swaps to spend their automation budget processing no-op entries and delaying legitimate position automation. Reconfiguring the position before the orphaned node is crossed does not clean the stale node because `_setPositionConfig` removes triggers using the already-cleared `MODE_NONE` configuration.",
+      "exploit_steps": [
+        "Configure an AUTO_LEND vault and configure a position with AUTO_LEND so both deposit-side triggers are registered.",
+        "Move the pool price across one deposit trigger so the hook pops that trigger and calls `autoLendDeposit`.",
+        "Make the lending deposit fail and make `_increaseLiquidity` unable to restore the original liquidity, causing `_restoreAutoLendPosition` to reach its `restored0 == 0 && restored1 == 0` branch.",
+        "`_restoreAutoLendPosition` calls `_disablePosition`, but the opposite deposit trigger remains registered in `_lowerTriggerAfterSwap` or `_upperTriggerAfterSwap`.",
+        "Repeat this with multiple positions, then submit swaps that cross the stale trigger buckets; each stale position is popped and dispatched while its configuration is `MODE_NONE`, consuming one execution slot and delaying valid automation actions."
+      ],
+      "lens": "lifecycle#2",
+      "judge_note": "1 pass(es): lifecycle#2. Condition: Auto-lend restoration restores no liquidity and disables the position. _disablePosition clears configuration but does not remove the opposite-side deposit trigger left in the linked list. The disabled node is later dispatched as MODE_NONE, consuming part of the per-swap execution budget and enabling trigger-based gas griefing.",
+      "poc": null
+    },
+    {
+      "title": "Per-collection LP protocol fees can be rounded to zero repeatedly",
+      "severity": "medium",
+      "location": "RevertHookAutoLendActions.sol:239-245 (_accrueProtocolFee)",
+      "description": "The time-weighted LP protocol fee is calculated with integer division independently for every liquidity operation: `fee0 = fees0 * accumulatedActiveTime * lpFeeBps / denominator` and likewise for currency1. Fractional fee remainders are discarded and are not carried into a later collection. Because `takeProtocolFees` runs on every fee-only collection and `autoCollect` is publicly callable, a position can collect many small fee slices for which the individually rounded protocol fee is zero, even though the aggregate collected fees should incur a material protocol fee.",
+      "impact": "The protocol recipient can be systematically underpaid. For example, with a 1% protocol fee and an active position collecting 99 raw token units per operation, every operation charges zero protocol fee; after 100 such collections, 9,900 units have been collected while the protocol should have received approximately 99 units.",
+      "exploit_steps": [
+        "Configure a position with an active collection mode and ensure the configured LP protocol fee is nonzero, such as 100 bps.",
+        "Allow the position to accrue a small fee amount below the fee denominator threshold, such as 99 raw units for a 1% fee.",
+        "Call the public `autoCollect` path to collect that slice, causing `_accrueProtocolFee` to round the protocol fee down to zero.",
+        "Repeat the accrual and collection cycle many times, or have a keeper invoke `autoCollect` after each small fee accrual.",
+        "Observe that `protocolFeesAccrued` remains zero while the aggregate collected LP fees would produce a material protocol fee."
+      ],
+      "lens": "math_precision#2",
+      "judge_note": "1 pass(es): math_precision#2. Condition: A position repeatedly collects small LP-fee amounts whose individually rounded protocol fee is zero. _accrueProtocolFee floors each collection independently and stores no fractional remainder. Publicly callable auto-collects can therefore systematically underpay the protocol relative to the aggregate fee due.",
+      "poc": null
+    },
+    {
+      "title": "Auto-lending gain fees can be bypassed by splitting gains across withdrawals",
+      "severity": "medium",
+      "location": "RevertHookAutoLendActions.sol:469-475 (_processLendingGain)",
+      "description": "The protocol fee on an ERC4626 lending gain is independently floored on every withdrawal: `protocolFee = gain * hookFeeController.autoLendFeeBps() / 10000`. No fractional fee remainder is stored. The withdrawal path resets the position's recorded `autoLendAmount` and can re-enter the position into the lending vault, so gains can be realized in multiple withdrawal/redeposit cycles. Each gain below the fee-denominator threshold pays zero even though the aggregate gain should be charged.",
+      "impact": "A position owner can retain the protocol's intended share of lending yield by realizing many small gains. With a 1% fee, 100 cycles each realizing 99 raw units produce 9,900 aggregate gain but zero protocol fee instead of approximately 99 units.",
+      "exploit_steps": [
+        "Configure an auto-lend position with a nonzero `autoLendFeeBps`, such as 100 bps, and a lending vault whose share price can increase over time.",
+        "Allow the lending position to accrue a small gain below the fee rounding threshold, such as 99 raw units for a 1% fee.",
+        "Cause the position's withdrawal trigger to fire while the position is in range, invoking `autoLendWithdraw` and `_processLendingGain`.",
+        "Let the withdrawn funds be re-entered into a new lending position, which resets `autoLendAmount` to the post-withdrawal amount.",
+        "Repeat the yield accrual and withdrawal/redeposit cycle many times; each individual gain rounds its protocol fee to zero while the aggregate gain is materially larger."
+      ],
+      "lens": "math_precision#2",
+      "judge_note": "1 pass(es): math_precision#2. Condition: An auto-lend position realizes gains through multiple withdrawals and redeposits, with each gain below the fee-rounding threshold. _processLendingGain independently floors the fee for every withdrawal and carries no fractional remainder. Splitting yield across cycles can therefore avoid the intended aggregate auto-lend protocol fee.",
+      "poc": null
+    },
+    {
+      "title": "Fee-rate changes retroactively reprice live accruals",
+      "severity": "medium",
+      "location": "HookFeeController.sol:setLpFeeBps; HookFeeController.sol:setAutoLendFeeBps; RevertHookAutoLendActions.sol:_accrueProtocolFee; RevertHookAutoLendActions.sol:_processLendingGain",
+      "description": "Changing lpFeeBps does not checkpoint active positions. When a position later collects, _accrueProtocolFee applies the newly configured rate to the entire feeDelta accumulated since lastCollect, including fees earned before the setter call. Likewise, _processLendingGain applies the current autoLendFeeBps to the entire redemption gain, without recording the fee rate at deposit or during the accrual period.",
+      "impact": "Governance can set lpFeeBps to zero immediately before a live position collects and permanently eliminate protocol fees on the prior accrual period, or raise it and overcharge users for historical fees. The same issue lets a live auto-lend position's pre-change yield be charged at a post-change auto-lend fee rate.",
+      "exploit_steps": [
+        "Activate a position and let it accrue LP fees while lpFeeBps is set to a nonzero value.",
+        "Before the position performs its next fee-collecting liquidity operation, call setLpFeeBps with zero or another different rate.",
+        "Trigger the collection. _accrueProtocolFee reads the new rate and applies it to all fees in feeDelta since lastCollect, including fees earned before the change.",
+        "Alternatively, deposit into auto-lend, allow the vault share value to increase, change autoLendFeeBps, and then call autoLendForceExit or trigger autoLendWithdraw; the new rate is applied to the full historical gain."
+      ],
+      "lens": "admin_config#1, admin_config#2",
+      "judge_note": "2 pass(es): admin_config#1, admin_config#2. Condition: Governance changes LP or auto-lend fee rates while live positions have uncollected accruals or unrealized gains. Both setters mutate global rates without checkpointing positions, and settlement applies the current rate to the entire historical interval or redemption gain. Pre-change LP fees and lending gains can therefore be repriced upward or downward by a later trusted-admin update.",
+      "poc": null
+    },
+    {
+      "title": "Removing the auto-lend vault silently consumes live deposit triggers",
+      "severity": "medium",
+      "location": "RevertHookConfig.sol:15-23 and RevertHookExecution.sol:111-127",
+      "description": "setAutoLendVault permits an owner to clear a vault by setting it to address(0), but does not update or disable existing AUTO_LEND position configurations. When an AUTO_LEND trigger fires, _afterSwap pops the trigger before dispatch. _handleAutoLend then calls autoLendDeposit; if the global vault mapping is empty, autoLendDeposit only emits failure events and returns. There is no trigger requeue or rearming path in this failure branch.",
+      "impact": "Changing or removing the global vault while positions are live permanently removes the fired AUTO_LEND deposit trigger. The position remains configured but will no longer automatically lend when it leaves range; restoring the vault mapping alone does not restore the consumed trigger. Users must manually reconfigure the position.",
+      "exploit_steps": [
+        "Configure an AUTO_LEND position while a valid vault V1 is registered for the relevant token.",
+        "Ensure the position is armed and has a future deposit trigger.",
+        "Call setAutoLendVault(token, address(0)), or replace the mapping with a configuration that is unavailable to the existing position.",
+        "Move the pool price across the position's deposit trigger.",
+        "The callback pops the trigger, autoLendDeposit finds no vault and returns, and no code re-inserts the trigger; the automation is thereafter inactive until manual reconfiguration."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "1 pass(es): admin_config#1. Condition: The owner removes or clears the global auto-lend vault while AUTO_LEND positions remain live. The fired trigger is popped before autoLendDeposit discovers that the vault is missing, and the failure branch does not re-arm it. Restoring the vault later does not restore the consumed trigger, permanently disabling automation on that side.",
+      "poc": null
+    },
+    {
+      "title": "Invalid live routes can consume automation triggers and disable actions",
+      "severity": "medium",
+      "location": "HookRouteController.sol:37-49 and RevertHookExecution.sol:129-148",
+      "description": "setRoute validates only token inequality, fee bounds, and tick-spacing bounds. It does not verify that the resulting PoolKey is initialized or usable. A live position's action resolves to the newly configured route, and an uninitialized route causes _validateSwapPoolPrice to revert because getSlot0 returns a zero price. Trigger handlers remove or pop their triggers before dispatch and do not reinsert them when the delegated action fails.",
+      "impact": "A route update to an uninitialized or otherwise unusable pool causes AUTO_RANGE, AUTO_EXIT, or related trigger actions to fail. Because the trigger was consumed before the failure, the position can lose its automation permanently, even after governance later fixes the route, until the owner manually reconfigures it.",
+      "exploit_steps": [
+        "Create a live position with an armed AUTO_RANGE or AUTO_EXIT trigger.",
+        "Call setRoute for the position's token direction using valid fee and tick-spacing values for a pool that has not been initialized.",
+        "Move the source pool across the position's trigger.",
+        "The trigger is popped or removed, the route action reaches _validateSwapPoolPrice and reverts on the zero slot-0 price, and the failure is caught by the dispatcher.",
+        "Observe that the trigger is not requeued; subsequent swaps no longer execute that automation trigger."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "1 pass(es): admin_config#1. Condition: The owner changes a live route to an uninitialized or otherwise unusable pool. setRoute does not verify route usability, while trigger handlers consume triggers before delegated execution. A bad route can therefore make automation fail and permanently consume the fired trigger until the user manually reconfigures the position.",
+      "poc": null
+    },
+    {
+      "title": "Changing the protocol recipient redirects already-accrued fees",
+      "severity": "medium",
+      "location": "HookFeeController.sol:setProtocolFeeRecipient; RevertHookAutoLendActions.sol:takeProtocolFees; RevertHookAutoLendActions.sol:_sendLendingProtocolFee; RevertHookSwapActions.sol:_settleSwapDeltas",
+      "description": "The recipient is stored only as one global mutable address. No recipient is associated with an LP fee accrual or an auto-lend position. takeProtocolFees, _sendLendingProtocolFee, and _settleSwapDeltas read the current protocolFeeRecipient at settlement time, so fees that were earned or generated under the previous recipient are sent to the newly configured recipient.",
+      "impact": "A recipient change while positions have uncollected LP fees or unrealized auto-lend gains reallocates historical protocol revenue to the new address. The old recipient cannot claim those fees, while the new recipient receives value generated before it was configured.",
+      "exploit_steps": [
+        "Configure protocolFeeRecipient as account A and activate a position.",
+        "Allow the position to accrue LP fees without collecting them, or allow an auto-lend position to accrue an unrealized gain.",
+        "Call setProtocolFeeRecipient with account B before the collection or redemption.",
+        "Collect the LP fees or redeem the auto-lend shares; the fee settlement reads account B and pays B for the entire historical amount."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "1 pass(es): admin_config#2. Condition: The protocol fee recipient is changed while pending LP fees, lending gains, or other unsettled fees exist. Fee settlement reads only the current global recipient, with no recipient snapshot for accrued value. Changing the recipient can therefore redirect historical pending fees from the former recipient to the new one.",
+      "poc": null
+    },
+    {
+      "title": "Unbounded trigger arrays enable front-run gas griefing and trigger starvation",
+      "severity": "medium",
+      "location": "TickLinkedList.sol:97-100 and TickLinkedList.sol:254-269; RevertHookTriggers.sol:363-374; RevertHookCallbacks.sol:125-163",
+      "description": "Trigger registrations at the same tick are stored in an unbounded tokenId array. Every insertion linearly scans the entire active array in _addToTickMapping, and removals likewise linearly scan it in _removeFromTickMapping. There is no per-tick or per-pool registration limit. In addition, afterSwap processes at most _MAX_EXECUTIONS_PER_SWAP (32) token IDs, so all registrations at a fired tick are processed in insertion order across multiple swaps.",
+      "impact": "An attacker can front-run a user's position configuration by creating many positions with an identical aligned trigger tick, causing the victim's setPositionConfig or trigger update to require an O(N) storage scan and eventually exceed the block gas limit. If the victim's trigger is appended after the attacker's entries, the attacker can also delay the victim's automation for roughly N/32 subsequent swaps while the attacker-controlled entries consume the per-swap execution budget. This can deny or materially delay auto-exit, auto-range, auto-lend, or auto-leverage actions for positions sharing the saturated tick.",
+      "exploit_steps": [
+        "Choose a configured pool and an aligned future lower or upper trigger tick that is not currently satisfied.",
+        "Mint many positions across many accounts in that pool, keep each position above the minimum automation value, and configure each with a trigger at the same tick. Each configuration appends a token ID to the same TickLinkedList tokenIds array.",
+        "Continue until the active array is large enough that the linear _addToTickMapping scan approaches or exceeds the transaction block gas limit.",
+        "Front-run a victim's setPositionConfig transaction that uses the saturated tick; the trigger insertion or update scans the attacker's entire array and reverts out of gas.",
+        "Alternatively, configure the victim successfully after the attacker entries, then move the pool across the tick. afterSwap pops only 32 entries per swap, so the attacker entries are dispatched first and the victim's trigger is postponed until enough later swaps process the queue."
+      ],
+      "lens": "adversarial#2",
+      "judge_note": "1 pass(es): adversarial#2. Condition: An attacker can create many positions sharing the victim's trigger tick. Per-tick token arrays are unbounded and insertion/removal scans them linearly, while afterSwap processes at most 32 entries per swap. Sufficient registrations can cause configuration gas griefing and materially delay legitimate automation.",
+      "poc": null
+    },
+    {
+      "title": "First LP-fee collection permanently bypasses the time-weighted protocol fee",
+      "severity": "medium",
+      "location": "RevertHookAutoLendActions.sol:_accrueProtocolFee",
+      "description": "The function sets `state.lastCollect = currentTime` and clears `state.accumulatedActiveTime` before checking whether `lastCollect` is zero. When the first collection occurs, `feeTime` is calculated as zero (`lastCollect == 0 ? 0 : currentTime - lastCollect`), so the function returns `(0, 0)` and permanently discards the active time accumulated since activation. No code path initializes `lastCollect` when a position is activated, so every position's first fee collection skips the configured `lpFeeBps` charge.",
+      "impact": "The protocol loses its configured share of all LP fees collected by a position during its entire initial active period. The position owner receives or compounds the fees without the intended protocol fee, and the discarded active-time accounting cannot be recovered by later collections.",
+      "exploit_steps": [
+        "Configure a position with a nonzero automation mode and a nonzero `HookFeeController.lpFeeBps` so `_activatePosition` sets `lastActivated` while `lastCollect` remains zero.",
+        "Leave the position active while it accrues positive LP fees, without performing any prior fee collection.",
+        "Call the permissionless `autoCollect` path, or otherwise perform the position's first liquidity operation that invokes `_takeProtocolFees` with a positive `feeDelta`.",
+        "`_accrueProtocolFee` computes `feeTime = 0` because `lastCollect == 0`, resets `accumulatedActiveTime`, and returns zero protocol fees.",
+        "Collect or compound the positive LP fees; the protocol receives no fee for the entire period before this first collection, and subsequent collections cannot recover it."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "1 pass(es): edge_case_boundary#2. Condition: A position performs its first LP-fee collection after activation. _accrueProtocolFee records and clears active-time state before calculating feeTime, and lastCollect is never initialized on activation. With lastCollect == 0, the first collection returns zero protocol fee and discards the initial active-time accounting.",
+      "poc": null
+    },
+    {
+      "title": "Initial fee recipient can be set to PoolManager or PositionManager",
+      "severity": "low",
+      "location": "HookFeeController.sol:53-62, 181-202 (constructor and _validateProtocolFeeRecipient)",
+      "description": "The constructor validates the PoolManager and PositionManager addresses only by calling getters on the hook. When the controller is deployed before the hook, as explicitly contemplated by the code, the hook has no code and _hookAddressGetter returns address(0), so the constructor accepts a protocolFeeRecipient equal to the real PoolManager or PositionManager. Later setProtocolFeeRecipient rejects these addresses, but the invalid constructor value is never corrected automatically.",
+      "impact": "Swap and auto-lend protocol fees sent to the PositionManager can be taken by an arbitrary caller through its permissionless SWEEP action. Fees sent to the PoolManager are self-transfers and are destroyed. This violates the invariant that the protocol recipient cannot be either system contract and can permanently lose protocol revenue.",
+      "exploit_steps": [
+        "Deploy HookFeeController before RevertHook and pass the PositionManager address, or PoolManager address, as protocolFeeRecipient.",
+        "Deploy the hook at the expected address; the controller's initial invalid recipient remains stored because there is no post-deployment revalidation.",
+        "Trigger an automated swap or auto-lend withdrawal that generates a protocol fee.",
+        "For a PositionManager recipient, call the PositionManager's permissionless SWEEP action and take the fee balance; for a PoolManager recipient, the fee is sent to the manager itself and destroyed."
+      ],
+      "lens": "access_control#1, admin_config#1, admin_config#2, edge_case_boundary#1",
+      "judge_note": "4 pass(es): access_control#1, admin_config#1, admin_config#2, edge_case_boundary#1. Condition: Deployment initializes the fee controller with the future PoolManager or PositionManager address before the hook has runtime code. The constructor's tolerant getter calls return address(0) for an undeployed hook, so it can accept a system contract that the post-deployment setter would reject. PoolManager-directed fees are lost and PositionManager-directed fees can be permissionlessly swept; this requires a trusted deployment misconfiguration.",
+      "poc": null
+    },
+    {
+      "title": "Fee-on-transfer pool currencies silently underpay hook recipients",
+      "severity": "low",
+      "location": "RevertHookPositionActions.sol:320-336; RevertHookAutoLendActions.sol:479-498; RevertHookActionBase.sol:465-473; RevertHookSwapActions.sol:218-244",
+      "description": "The hook uses Currency.transfer or PoolManager.take for rewards, leftovers, lending fees, and swap protocol fees, but does not verify the recipient's actual balance increase or otherwise account for transfer taxes. A fee-on-transfer token can return success while debiting the hook or PoolManager by the gross amount and crediting the recipient with less. For example, _payCollectRewards deducts reward0/reward1 from the amounts returned to the position owner even when the caller receives less than that reward, and _sendLendingProtocolFee emits the gross protocol fee despite the recipient receiving only the post-tax amount.",
+      "impact": "The fixed 1% auto-collect reward and direct-send protocol fees are not actually delivered in the recorded amounts. Transfer taxes are silently paid from collected fees, position leftovers, or protocol fee flows, and events/accounting overstate what recipients received. A token issuer can capture the difference whenever a fee-on-transfer currency is used as a pool currency.",
+      "exploit_steps": [
+        "Deploy or use an ERC20 pool currency whose transfer function returns true but debits the sender by amount plus a transfer tax while crediting the recipient with only amount.",
+        "Use that token in a pool and configure a position for AUTO_COLLECT, then allow the position to accrue fees.",
+        "Call autoCollect as a permissionless keeper. _payCollectRewards calls currency.transfer(keeper, reward), but the keeper receives reward minus the token tax while the hook's accounting subtracts the full reward.",
+        "Alternatively, use the token as an auto-lend or hook-managed swap currency. The protocol-fee transfer succeeds from the hook/PoolManager's perspective, but the configured protocol recipient receives less than the gross fee recorded and emitted."
+      ],
+      "lens": "external_calls#1",
+      "judge_note": "1 pass(es): external_calls#1. Condition: A fee-on-transfer token is used as a pool currency. Several hook payout paths transfer gross amounts and emit gross accounting without checking the recipient's received amount, so transfer taxes silently reduce rewards or protocol receipts. The issue depends on exotic token behavior rather than an ordinary ERC20 flow.",
+      "poc": null
+    },
+    {
+      "title": "Rebasing auction currencies can permanently lock escrowed balances",
+      "severity": "low",
+      "location": "HookAuctionController._pullExact and _transferOutExact; HookLeaseController._pullExact and _transferOutExact",
+      "description": "The controllers record deposits, refunds, protocol fees, and lease balances in nominal token units, while the exact-transfer checks only compare balances immediately before and after each operation. They do not account for rebases occurring between deposit/accrual and claim. A negative rebase can reduce the controller balance below the recorded obligation, causing every later transfer of the recorded amount to revert due to the balance-decrease or insufficient-balance check. The affected mapping is only cleared before the transfer and the revert restores it, so the balance remains permanently unclaimable until the token rebases upward again.",
+      "impact": "Users can permanently lose access to outbid refunds, lease refunds, and protocol fees, and pending obligations can make the controller insolvent after a negative rebase. Positive rebases also create unaccounted surplus that can be consumed by later obligations, breaking escrow conservation.",
+      "exploit_steps": [
+        "Configure a pool with an ERC20 whose balances can rebase downward; the configuration checks only that the token is an ERC20 pool currency and does not reject rebasing behavior.",
+        "Place an auction bid, or start a lease, so the controller records a refund/deposit obligation in nominal token units.",
+        "Trigger a negative rebase that reduces the controller's token balance below the recorded obligation.",
+        "Call claimRefund, claimProtocolFees, or exitLease/evictLease as appropriate.",
+        "The transfer of the recorded nominal amount reverts because the controller cannot debit that amount exactly; the recorded obligation remains locked."
+      ],
+      "lens": "external_calls#2",
+      "judge_note": "1 pass(es): external_calls#2. Condition: An auction or lease currency is rebasing and decreases between escrow accounting and a claim. Escrow obligations remain nominal while exact-transfer checks use the rebased balance, so claims can revert until the balance recovers and positive or negative rebases can break conservation. This requires an exotic rebasing currency.",
+      "poc": null
+    },
+    {
+      "title": "Rebasing ERC4626 share tokens are treated as unowned sweepable balance",
+      "severity": "low",
+      "location": "RevertHookActionBase._sweepableBalance (lines 457-462)",
+      "description": "_sweepableBalance subtracts the nominal `_custodiedShares[shareToken]` counter from the hook's current token balance. The counter is incremented using the shares returned by autoLendDeposit and is not adjusted for rebases or other balance changes in the share token. If an ERC4626 share token rebases upward, the hook's raw balance becomes larger than the nominal custody counter and the surplus is treated as available action balance. Any later action that calls _sendLeftoverTokens, _increaseLiquidity, or another whole-balance helper can transfer that surplus to the unrelated position owner. If the share token rebases downward, the function returns zero even while custody is recorded, preventing withdrawals or leaving shares stranded.",
+      "impact": "A rebasing ERC4626 share token can cause lending gains belonging to one auto-lend position to be paid to another position or its permissionless action caller. A downward rebase can also permanently block redemption paths because the hook attempts to redeem more shares than it actually holds.",
+      "exploit_steps": [
+        "Configure an auto-lend vault whose ERC4626 share token is also a token that can change balances independently of transfers, and configure a pool containing that share token.",
+        "Have position A deposit assets into the vault; the hook records the returned shares in `_custodiedShares`.",
+        "Trigger an upward rebase of the share token, increasing the hook's raw share-token balance without increasing `_custodiedShares`.",
+        "Create or use position B in the same pool and trigger an action such as auto-exit, auto-range, or auto-collect that calls _sendLeftoverTokens.",
+        "The action computes the rebase surplus as `balanceOfSelf() - _custodiedShares` and transfers it to B's beneficiary, diverting value belonging to position A."
+      ],
+      "lens": "external_calls#2",
+      "judge_note": "1 pass(es): external_calls#2. Condition: An ERC4626 share token used in the pool can rebase independently of the nominal custody counter. _sweepableBalance subtracts nominally recorded custody from the raw share balance, treating upward rebasing surplus as spendable and making downward-rebased custody potentially unredeemable. The impact depends on exotic rebasing share-token behavior.",
+      "poc": null
+    },
+    {
+      "title": "AUTO_EXIT does not verify that a vault actually repaid the debt",
+      "severity": "low",
+      "location": "RevertHookActionBase._repayDebtToVault (lines 546-561); RevertHookPositionActions._autoExitWithDebtRepayment (lines 128-147)",
+      "description": "_repayDebtToVault treats the requested `repaidAmount` as if it were repaid after calling `vault.repay`, but it does not check the vault's post-repayment debt or verify the vault received the requested amount. In _autoExitWithDebtRepayment, the result is never checked at all: after removing liquidity and calling _repayDebtToVault, the function can swap leftovers, call _finishAutoExit, disable the position, and distribute the remaining proceeds. A fee-on-transfer lend asset can debit the hook for the requested amount while the vault receives less, leaving debt outstanding after the collateral has been removed and sent to the beneficiary.",
+      "impact": "A debt-bearing position can be exited while its vault debt remains partially unpaid, transferring collateral proceeds to the beneficiary and leaving the vault/lenders undercollateralized. The configured-vault validation accepts fee-on-transfer pool assets because it checks only address compatibility.",
+      "exploit_steps": [
+        "Use a registered vault whose asset is a fee-on-transfer ERC20 that is also one of the position's pool currencies, and whose repay path credits the amount actually received.",
+        "Open a debt-bearing position and configure AUTO_EXIT.",
+        "Allow the position to reach its exit trigger, or otherwise invoke the authorized auto-exit path.",
+        "The hook removes all liquidity, approves the current debt amount, and calls vault.repay.",
+        "The token's transfer fee causes the vault to receive less than the approved/requested debt amount.",
+        "Because _autoExitWithDebtRepayment does not read loanInfo after repayment, it proceeds to finish the exit, disable automation, and send the remaining proceeds to the beneficiary while the vault still has outstanding debt."
+      ],
+      "lens": "external_calls#2",
+      "judge_note": "1 pass(es): external_calls#2. Condition: The lend asset is fee-on-transfer and the vault's repay implementation does not account for the reduced received amount. _repayDebtToVault assumes the requested amount was repaid and AUTO_EXIT does not verify the resulting debt before sending remaining collateral proceeds. Under the stated fee-on-transfer vault condition, collateral can be released while debt remains outstanding; the condition is an exotic token/integration precondition.",
+      "poc": null
+    },
+    {
+      "title": "Auction and lease pools accept protocol recipients with no claim path",
+      "severity": "low",
+      "location": "HookAuctionController.sol:configurePool (lines 417-426); HookLeaseController.sol:configurePool (lines 527-537)",
+      "description": "Both pool configuration functions reject zero, the hook, the controller, and the PoolManager, but do not require protocolFeeRecipient to be an externally callable account or reject other protocol contracts. Protocol fees are credited to protocolFeesAccrued[currency][protocolFeeRecipient], and claimProtocolFees can only be called by that exact recipient. A contract such as HookRouteController has no function that invokes claimProtocolFees on behalf of itself.",
+      "impact": "If governance configures a non-claimable contract as recipient, every subsequently accrued auction or rent protocol fee is permanently locked. Reconfiguring the pool does not migrate the old protocolFeesAccrued entry, and there is no rescue function for it.",
+      "exploit_steps": [
+        "Deploy or identify a contract such as HookRouteController, which has no function capable of calling claimProtocolFees on itself.",
+        "Configure an auction or lease pool with that contract as protocolFeeRecipient; the validation accepts it.",
+        "Generate protocol fees by materializing an auction bid or accruing lease rent.",
+        "The controller credits protocolFeesAccrued[currency][routeController]. An externally owned account cannot claim it because msg.sender is different, and the route controller has no call path to invoke claimProtocolFees.",
+        "Reconfigure or wind down the pool if desired; the old mapping entry remains stranded permanently."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "1 pass(es): admin_config#2. Condition: A trusted owner configures an auction or lease pool with a contract recipient that cannot call claimProtocolFees. Protocol fees are credited under the exact recipient address, but claims require msg.sender to equal that address and there is no rescue or delegation path. Such fees become inaccessible after this trusted configuration mistake.",
+      "poc": null
+    },
+    {
+      "title": "Winner views ignore the live executor denylist",
+      "severity": "low",
+      "location": "HookAuctionController.sol:622-647; HookLeaseController.sol:782-793",
+      "description": "Both rollover-aware winner views return the configured discounted fee without checking executorDenied. getActiveWinner returns the active bidder, executor, bid, and discounted fee whenever auction.bid != 0, while getActiveLessee returns the lessee and discounted fee whenever the lease is solvent. However, beforeSwap re-reads executorDenied and withholds the fee override from a denied executor. The views therefore claim that a denied executor receives the discount even though the execution path has already revoked it.",
+      "impact": "Integrators, keepers, and users relying on these views can route swaps through an executor believing the discounted fee is active, while the hook charges the normal LP fee. Monitoring and accounting systems can also incorrectly report the active winner/lessee and expected fee after governance denial.",
+      "exploit_steps": [
+        "Configure a pool and install an admitted executor as the auction winner or active lease executor.",
+        "Have the hook owner call setExecutorDenied(executor, true).",
+        "Call getActiveWinner for the auction pool or getActiveLessee for the lease pool; the view still returns the executor and discounted lpFee.",
+        "Submit a swap through that executor based on the returned view.",
+        "beforeSwap checks executorDenied and returns no fee override, so the swap pays the normal pool fee despite the view reporting the discount."
+      ],
+      "lens": "temporal_staleness#1",
+      "judge_note": "1 pass(es): temporal_staleness#1. Condition: An executor is placed on the live denylist while consumers rely on getActiveWinner or getActiveLessee. The views continue returning the discounted fee without checking executorDenied, although beforeSwap withholds it. This creates stale off-chain and integrator-facing information but does not directly transfer funds.",
+      "poc": null
+    }
+  ],
+  "rejected": [],
+  "raw_findings": [
+    {
+      "title": "Position migration resets protocol-fee time accounting",
+      "severity": "medium",
+      "location": "RevertHookMigrationActions.sol:_migratePositionState; RevertHookActionBase.sol:_copyPositionConfig",
+      "description": "Both remint migration paths move configuration, swap protection, and pending protocol fees, but never migrate PositionState.lastCollect, accumulatedActiveTime, or the prior collection checkpoint. The replacement is a fresh token ID whose lastCollect is zero. On the first subsequent liquidity-fee collection, _accrueProtocolFee computes feeTime as zero when lastCollect == 0 and returns no protocol fee, even though the replacement position has been active and the old position had already established fee-accounting state. The old token's active-time state is stranded when _disablePosition is called.",
+      "impact": "Every migrated position can avoid the time-weighted LP protocol fee on its first post-migration fee collection. An owner can repeatedly remint or auto-range a position and obtain a fee-free collection window, causing permanent protocol-fee under-collection.",
+      "exploit_steps": [
+        "Configure and activate a position with a mode that permits remint migration, and perform at least one fee collection so the old token's lastCollect is nonzero.",
+        "Trigger AUTO_RANGE or perform an authorized tagged remint migration, causing _migratePositionState or _migrateRemintedPosition to move the automation to a new token ID.",
+        "Allow the replacement position to accrue LP fees.",
+        "Call autoCollect or remove liquidity on the replacement. Its new PositionState.lastCollect is zero, so _accrueProtocolFee charges no LP protocol fee for this collection.",
+        "Repeat the remint process to obtain another first-collection exemption."
+      ],
+      "lens": "accounting#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Nearest-trigger selection wraps negative distance and chooses the wrong side",
+      "severity": "medium",
+      "location": "RevertHookLookupBase.sol:82-87 (_checkTriggerConditions)",
+      "description": "When both lower and upper triggers are satisfied, the lower distance is calculated as `uint256(int256(lowerTrigger) - int256(currentTickLower))`. Because a satisfied lower trigger is less than or equal to the current tick, this value is negative and wraps to a near-maximum uint256 instead of being converted to an absolute distance. The comparison therefore almost always selects the upper trigger, even when the lower trigger is materially closer.",
+      "impact": "Immediate execution and migration validation can select the wrong trigger direction. Depending on the configured modes, the hook may execute an auto-exit, range change, leverage adjustment, or lending action for the farther side, causing swaps and position changes at the wrong price direction and potentially imposing avoidable trading loss.",
+      "exploit_steps": [
+        "Configure a position with trigger-based automation whose lower and upper trigger conditions can overlap, such as a lower trigger at tick 100 and an upper trigger at tick -200; the configuration path does not reject overlapping absolute triggers.",
+        "Place the pool at tick 0 so both `currentTickLower <= lowerTrigger` and `currentTickLower >= upperTrigger` are true.",
+        "Invoke `setPositionConfig` or otherwise reach immediate trigger evaluation.",
+        "The lower distance becomes `uint256(-100)`, while the upper distance is 200, so the wrapped lower distance is larger and the code returns the upper trigger instead of the nearer lower trigger.",
+        "The selected upper-side action is consumed and dispatched, although the lower-side action was the nearer satisfied trigger."
+      ],
+      "lens": "accounting#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Vault migration overwrites replacement configuration without clearing replacement accounting state",
+      "severity": "medium",
+      "location": "RevertHookMigrationActions.sol:110-138 and 260-347 (migrateVaultPosition and _migratePositionState)",
+      "description": "`migrateVaultPosition` verifies ownership and transform-token relationships but does not require the replacement token to be blank. `_migratePositionState` then overwrites `_positionConfigs[newTokenId]`, overwrites swap protection, merges pending protocol fees, and adds new trigger nodes without clearing the replacement's existing `PositionState`, pending triggers, or auto-lend custody state. In particular, `_positionStates[newTokenId].autoLendShares`, `autoLendAmount`, `autoLendVault`, active-time fields, and the corresponding `_custodiedShares` total are retained while the old token's configuration is copied over them.",
+      "impact": "A migration onto a previously configured or auto-lent replacement produces mismatched token-ID accounting: the replacement can carry lending shares and custody totals belonging to its prior state while operating under the old position's configuration, and old and new trigger registrations can coexist. Subsequent withdrawals, force exits, protocol-fee settlement, or automation can redeem or settle against the wrong state and can leave shares, fee obligations, or trigger registrations stranded.",
+      "exploit_steps": [
+        "Have a registered vault hold two position NFTs with the same vault-side owner, with the prospective replacement NFT already carrying automation state or auto-lend shares.",
+        "Start a vault transform for the old token that results in the existing NFT being supplied as `newTokenId`, and call `migrateVaultPosition(oldTokenId, newTokenId)` during the transform.",
+        "The migration checks only that both NFTs are held by the vault and that the transform IDs and vault-side owners match; it does not reject the nonblank replacement.",
+        "`_migratePositionState` copies the old configuration to the replacement, adds the old pending protocol fees, and adds the old triggers, but leaves the replacement's prior `PositionState`, custody shares, and prior trigger nodes in storage.",
+        "Trigger a later auto-lend withdrawal, force exit, protocol-fee settlement, or automation walk on the replacement; the operation uses the mixed old/new accounting state and can settle or redeem value under an unrelated configuration."
+      ],
+      "lens": "accounting#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Failed auto-lend deposits permanently lose the fired-side trigger",
+      "severity": "medium",
+      "location": "RevertHookAutoLendActions.sol:_restoreAutoLendPosition (lines 515-545)",
+      "description": "The swap-time trigger node is popped before autoLendDeposit executes. When the ERC4626 deposit reverts or returns zero shares, _restoreAutoLendPosition successfully restores liquidity but calls _removeAutoLendDepositTrigger(tokenId, poolKey, positionInfo, isUpperTrigger) and never re-adds the position's deposit triggers. The trigger on the fired side has already been popped, so this removal is a no-op; the opposite-side trigger remains, but the fired-side trigger is permanently absent while the position remains activated and configured for AUTO_LEND.",
+      "impact": "After one failed or zero-share lending deposit, the position no longer responds to future out-of-range crossings on the failed side. Its liquidity can remain outside the range indefinitely instead of being deposited into the lending vault, causing loss of expected lending yield and breaking the AUTO_LEND lifecycle.",
+      "exploit_steps": [
+        "Configure a position with AUTO_LEND and valid lending vaults, leaving the position activated with both deposit-side triggers registered.",
+        "Move the pool price across one deposit trigger so the trigger node is popped and autoLendDeposit is dispatched.",
+        "Cause the configured ERC4626 vault's deposit call to revert or return zero shares, for example through a temporary vault failure or a zero-share rounding condition.",
+        "Allow the restoration path to restore the position's liquidity successfully.",
+        "Observe that the fired-side trigger was not reinserted; later crossings of that side no longer invoke autoLendDeposit."
+      ],
+      "lens": "lifecycle#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Remint migration arms automation below the minimum position-value gate",
+      "severity": "medium",
+      "location": "RevertHookActionBase.sol:_copyPositionConfig (lines 134-146), called by RevertHookAutoLendActions._processLendWithdraw (lines 436-450)",
+      "description": "_copyPositionConfig copies the old configuration, sets lastActivated, and unconditionally calls _addPositionTriggers without checking _minPositionValueNative. The normal configuration path and the vault migration path enforce the minimum-value gate, but the auto-lend withdrawal remint path calls _migrateRemintedPosition, which uses _copyPositionConfig and bypasses that validation.",
+      "impact": "If an auto-lend vault suffers a loss and withdrawal/reentry produces a replacement position that has nonzero liquidity but value below the configured minimum, the replacement is nevertheless activated and trigger-armed. This violates the position lifecycle invariant and can leave dust positions exposed to repeated permissionless automation attempts and trigger processing until the owner manually disables them.",
+      "exploit_steps": [
+        "Configure a position above the minimum value with AUTO_LEND and let it deposit one side into the configured ERC4626 vault.",
+        "Cause the lending vault's share price to fall so redemption returns a small but nonzero amount that can still mint liquidity below _minPositionValueNative.",
+        "Trigger autoLendWithdraw.",
+        "Observe that _processLendWithdraw mints a replacement and calls _migrateRemintedPosition.",
+        "Observe that _copyPositionConfig installs the old nonempty configuration and triggers without checking the replacement's value, leaving the below-minimum position activated."
+      ],
+      "lens": "lifecycle#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Failed auto-lend restoration leaves a disabled position's opposite trigger orphaned",
+      "severity": "medium",
+      "location": "RevertHookAutoLendActions.sol:515-545",
+      "description": "When auto-lend deposit restoration fails, `_restoreAutoLendPosition` calls `_disablePosition(tokenId)` but does not remove the position's remaining deposit trigger. The trigger that fired was already popped by `_afterSwap`, while the opposite-side trigger remains in the linked list. `_disablePosition` only clears the configuration and deactivates the position; it does not remove trigger nodes. Consequently, a disabled position remains reachable from a trigger list and is later dispatched with `MODE_NONE`.",
+      "impact": "Dead trigger nodes consume the bounded `_MAX_EXECUTIONS_PER_SWAP` execution budget. An attacker can accumulate many such disabled positions, causing subsequent swaps to spend their automation budget processing no-op entries and delaying legitimate position automation. Reconfiguring the position before the orphaned node is crossed does not clean the stale node because `_setPositionConfig` removes triggers using the already-cleared `MODE_NONE` configuration.",
+      "exploit_steps": [
+        "Configure an AUTO_LEND vault and configure a position with AUTO_LEND so both deposit-side triggers are registered.",
+        "Move the pool price across one deposit trigger so the hook pops that trigger and calls `autoLendDeposit`.",
+        "Make the lending deposit fail and make `_increaseLiquidity` unable to restore the original liquidity, causing `_restoreAutoLendPosition` to reach its `restored0 == 0 && restored1 == 0` branch.",
+        "`_restoreAutoLendPosition` calls `_disablePosition`, but the opposite deposit trigger remains registered in `_lowerTriggerAfterSwap` or `_upperTriggerAfterSwap`.",
+        "Repeat this with multiple positions, then submit swaps that cross the stale trigger buckets; each stale position is popped and dispatched while its configuration is `MODE_NONE`, consuming one execution slot and delaying valid automation actions."
+      ],
+      "lens": "lifecycle#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Constructor allows PositionManager as direct-send fee recipient before hook deployment",
+      "severity": "medium",
+      "location": "HookFeeController.sol:53-61, 181-201",
+      "description": "The constructor validates the initial protocol fee recipient while the hook may not yet have runtime code. `_validateProtocolFeeRecipient` identifies the PositionManager only by calling the hook's `positionManager()` getter through `_hookAddressGetter`; when the hook is not deployed, the staticcall fails and `_hookAddressGetter` returns address(0). Consequently, a deployment that creates the fee controller before the hook can set `protocolFeeRecipient` to the actual PositionManager, and there is no post-deployment revalidation or mandatory setter call. The code comments acknowledge that the PositionManager's permissionless SWEEP action transfers its entire currency balance to the sweeper.",
+      "impact": "Protocol swap and auto-lend fees are sent directly to the PositionManager instead of a controlled recipient. Any account can invoke the PositionManager's permissionless SWEEP action and take those accrued protocol fees, permanently depriving the protocol of them.",
+      "exploit_steps": [
+        "Deploy HookFeeController before RevertHook, passing the future hook address and the PositionManager address as `protocolFeeRecipient`.",
+        "During construction, the hook has no code, so `_hookAddressGetter(IHookSystemContractGetters.positionManager.selector)` returns address(0) and the invalid recipient is accepted.",
+        "Deploy the hook at the expected address without subsequently calling `setProtocolFeeRecipient`.",
+        "Execute hook-managed swaps or auto-lend withdrawals that generate protocol fees; `RevertHookSwapActions` and the auto-lend sidecar transfer those fees to the configured PositionManager address.",
+        "Call the PositionManager's permissionless SWEEP action for the affected currency and receive the PositionManager's entire balance, including the protocol fees."
+      ],
+      "lens": "access_control#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Per-collection LP protocol fees can be rounded to zero repeatedly",
+      "severity": "medium",
+      "location": "RevertHookAutoLendActions.sol:239-245 (_accrueProtocolFee)",
+      "description": "The time-weighted LP protocol fee is calculated with integer division independently for every liquidity operation: `fee0 = fees0 * accumulatedActiveTime * lpFeeBps / denominator` and likewise for currency1. Fractional fee remainders are discarded and are not carried into a later collection. Because `takeProtocolFees` runs on every fee-only collection and `autoCollect` is publicly callable, a position can collect many small fee slices for which the individually rounded protocol fee is zero, even though the aggregate collected fees should incur a material protocol fee.",
+      "impact": "The protocol recipient can be systematically underpaid. For example, with a 1% protocol fee and an active position collecting 99 raw token units per operation, every operation charges zero protocol fee; after 100 such collections, 9,900 units have been collected while the protocol should have received approximately 99 units.",
+      "exploit_steps": [
+        "Configure a position with an active collection mode and ensure the configured LP protocol fee is nonzero, such as 100 bps.",
+        "Allow the position to accrue a small fee amount below the fee denominator threshold, such as 99 raw units for a 1% fee.",
+        "Call the public `autoCollect` path to collect that slice, causing `_accrueProtocolFee` to round the protocol fee down to zero.",
+        "Repeat the accrual and collection cycle many times, or have a keeper invoke `autoCollect` after each small fee accrual.",
+        "Observe that `protocolFeesAccrued` remains zero while the aggregate collected LP fees would produce a material protocol fee."
+      ],
+      "lens": "math_precision#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Auto-lending gain fees can be bypassed by splitting gains across withdrawals",
+      "severity": "medium",
+      "location": "RevertHookAutoLendActions.sol:469-475 (_processLendingGain)",
+      "description": "The protocol fee on an ERC4626 lending gain is independently floored on every withdrawal: `protocolFee = gain * hookFeeController.autoLendFeeBps() / 10000`. No fractional fee remainder is stored. The withdrawal path resets the position's recorded `autoLendAmount` and can re-enter the position into the lending vault, so gains can be realized in multiple withdrawal/redeposit cycles. Each gain below the fee-denominator threshold pays zero even though the aggregate gain should be charged.",
+      "impact": "A position owner can retain the protocol's intended share of lending yield by realizing many small gains. With a 1% fee, 100 cycles each realizing 99 raw units produce 9,900 aggregate gain but zero protocol fee instead of approximately 99 units.",
+      "exploit_steps": [
+        "Configure an auto-lend position with a nonzero `autoLendFeeBps`, such as 100 bps, and a lending vault whose share price can increase over time.",
+        "Allow the lending position to accrue a small gain below the fee rounding threshold, such as 99 raw units for a 1% fee.",
+        "Cause the position's withdrawal trigger to fire while the position is in range, invoking `autoLendWithdraw` and `_processLendingGain`.",
+        "Let the withdrawn funds be re-entered into a new lending position, which resets `autoLendAmount` to the post-withdrawal amount.",
+        "Repeat the yield accrual and withdrawal/redeposit cycle many times; each individual gain rounds its protocol fee to zero while the aggregate gain is materially larger."
+      ],
+      "lens": "math_precision#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Fee-on-transfer pool currencies silently underpay hook recipients",
+      "severity": "medium",
+      "location": "RevertHookPositionActions.sol:320-336; RevertHookAutoLendActions.sol:479-498; RevertHookActionBase.sol:465-473; RevertHookSwapActions.sol:218-244",
+      "description": "The hook uses Currency.transfer or PoolManager.take for rewards, leftovers, lending fees, and swap protocol fees, but does not verify the recipient's actual balance increase or otherwise account for transfer taxes. A fee-on-transfer token can return success while debiting the hook or PoolManager by the gross amount and crediting the recipient with less. For example, _payCollectRewards deducts reward0/reward1 from the amounts returned to the position owner even when the caller receives less than that reward, and _sendLendingProtocolFee emits the gross protocol fee despite the recipient receiving only the post-tax amount.",
+      "impact": "The fixed 1% auto-collect reward and direct-send protocol fees are not actually delivered in the recorded amounts. Transfer taxes are silently paid from collected fees, position leftovers, or protocol fee flows, and events/accounting overstate what recipients received. A token issuer can capture the difference whenever a fee-on-transfer currency is used as a pool currency.",
+      "exploit_steps": [
+        "Deploy or use an ERC20 pool currency whose transfer function returns true but debits the sender by amount plus a transfer tax while crediting the recipient with only amount.",
+        "Use that token in a pool and configure a position for AUTO_COLLECT, then allow the position to accrue fees.",
+        "Call autoCollect as a permissionless keeper. _payCollectRewards calls currency.transfer(keeper, reward), but the keeper receives reward minus the token tax while the hook's accounting subtracts the full reward.",
+        "Alternatively, use the token as an auto-lend or hook-managed swap currency. The protocol-fee transfer succeeds from the hook/PoolManager's perspective, but the configured protocol recipient receives less than the gross fee recorded and emitted."
+      ],
+      "lens": "external_calls#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Rebasing auction currencies can permanently lock escrowed balances",
+      "severity": "medium",
+      "location": "HookAuctionController._pullExact and _transferOutExact; HookLeaseController._pullExact and _transferOutExact",
+      "description": "The controllers record deposits, refunds, protocol fees, and lease balances in nominal token units, while the exact-transfer checks only compare balances immediately before and after each operation. They do not account for rebases occurring between deposit/accrual and claim. A negative rebase can reduce the controller balance below the recorded obligation, causing every later transfer of the recorded amount to revert due to the balance-decrease or insufficient-balance check. The affected mapping is only cleared before the transfer and the revert restores it, so the balance remains permanently unclaimable until the token rebases upward again.",
+      "impact": "Users can permanently lose access to outbid refunds, lease refunds, and protocol fees, and pending obligations can make the controller insolvent after a negative rebase. Positive rebases also create unaccounted surplus that can be consumed by later obligations, breaking escrow conservation.",
+      "exploit_steps": [
+        "Configure a pool with an ERC20 whose balances can rebase downward; the configuration checks only that the token is an ERC20 pool currency and does not reject rebasing behavior.",
+        "Place an auction bid, or start a lease, so the controller records a refund/deposit obligation in nominal token units.",
+        "Trigger a negative rebase that reduces the controller's token balance below the recorded obligation.",
+        "Call claimRefund, claimProtocolFees, or exitLease/evictLease as appropriate.",
+        "The transfer of the recorded nominal amount reverts because the controller cannot debit that amount exactly; the recorded obligation remains locked."
+      ],
+      "lens": "external_calls#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Rebasing ERC4626 share tokens are treated as unowned sweepable balance",
+      "severity": "medium",
+      "location": "RevertHookActionBase._sweepableBalance (lines 457-462)",
+      "description": "_sweepableBalance subtracts the nominal `_custodiedShares[shareToken]` counter from the hook's current token balance. The counter is incremented using the shares returned by autoLendDeposit and is not adjusted for rebases or other balance changes in the share token. If an ERC4626 share token rebases upward, the hook's raw balance becomes larger than the nominal custody counter and the surplus is treated as available action balance. Any later action that calls _sendLeftoverTokens, _increaseLiquidity, or another whole-balance helper can transfer that surplus to the unrelated position owner. If the share token rebases downward, the function returns zero even while custody is recorded, preventing withdrawals or leaving shares stranded.",
+      "impact": "A rebasing ERC4626 share token can cause lending gains belonging to one auto-lend position to be paid to another position or its permissionless action caller. A downward rebase can also permanently block redemption paths because the hook attempts to redeem more shares than it actually holds.",
+      "exploit_steps": [
+        "Configure an auto-lend vault whose ERC4626 share token is also a token that can change balances independently of transfers, and configure a pool containing that share token.",
+        "Have position A deposit assets into the vault; the hook records the returned shares in `_custodiedShares`.",
+        "Trigger an upward rebase of the share token, increasing the hook's raw share-token balance without increasing `_custodiedShares`.",
+        "Create or use position B in the same pool and trigger an action such as auto-exit, auto-range, or auto-collect that calls _sendLeftoverTokens.",
+        "The action computes the rebase surplus as `balanceOfSelf() - _custodiedShares` and transfers it to B's beneficiary, diverting value belonging to position A."
+      ],
+      "lens": "external_calls#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "AUTO_EXIT does not verify that a vault actually repaid the debt",
+      "severity": "high",
+      "location": "RevertHookActionBase._repayDebtToVault (lines 546-561); RevertHookPositionActions._autoExitWithDebtRepayment (lines 128-147)",
+      "description": "_repayDebtToVault treats the requested `repaidAmount` as if it were repaid after calling `vault.repay`, but it does not check the vault's post-repayment debt or verify the vault received the requested amount. In _autoExitWithDebtRepayment, the result is never checked at all: after removing liquidity and calling _repayDebtToVault, the function can swap leftovers, call _finishAutoExit, disable the position, and distribute the remaining proceeds. A fee-on-transfer lend asset can debit the hook for the requested amount while the vault receives less, leaving debt outstanding after the collateral has been removed and sent to the beneficiary.",
+      "impact": "A debt-bearing position can be exited while its vault debt remains partially unpaid, transferring collateral proceeds to the beneficiary and leaving the vault/lenders undercollateralized. The configured-vault validation accepts fee-on-transfer pool assets because it checks only address compatibility.",
+      "exploit_steps": [
+        "Use a registered vault whose asset is a fee-on-transfer ERC20 that is also one of the position's pool currencies, and whose repay path credits the amount actually received.",
+        "Open a debt-bearing position and configure AUTO_EXIT.",
+        "Allow the position to reach its exit trigger, or otherwise invoke the authorized auto-exit path.",
+        "The hook removes all liquidity, approves the current debt amount, and calls vault.repay.",
+        "The token's transfer fee causes the vault to receive less than the approved/requested debt amount.",
+        "Because _autoExitWithDebtRepayment does not read loanInfo after repayment, it proceeds to finish the exit, disable automation, and send the remaining proceeds to the beneficiary while the vault still has outstanding debt."
+      ],
+      "lens": "external_calls#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Initial fee recipient can be set to PoolManager or PositionManager",
+      "severity": "high",
+      "location": "HookFeeController.sol:53-62, 181-202 (constructor and _validateProtocolFeeRecipient)",
+      "description": "The constructor validates the PoolManager and PositionManager addresses only by calling getters on the hook. When the controller is deployed before the hook, as explicitly contemplated by the code, the hook has no code and _hookAddressGetter returns address(0), so the constructor accepts a protocolFeeRecipient equal to the real PoolManager or PositionManager. Later setProtocolFeeRecipient rejects these addresses, but the invalid constructor value is never corrected automatically.",
+      "impact": "Swap and auto-lend protocol fees sent to the PositionManager can be taken by an arbitrary caller through its permissionless SWEEP action. Fees sent to the PoolManager are self-transfers and are destroyed. This violates the invariant that the protocol recipient cannot be either system contract and can permanently lose protocol revenue.",
+      "exploit_steps": [
+        "Deploy HookFeeController before RevertHook and pass the PositionManager address, or PoolManager address, as protocolFeeRecipient.",
+        "Deploy the hook at the expected address; the controller's initial invalid recipient remains stored because there is no post-deployment revalidation.",
+        "Trigger an automated swap or auto-lend withdrawal that generates a protocol fee.",
+        "For a PositionManager recipient, call the PositionManager's permissionless SWEEP action and take the fee balance; for a PoolManager recipient, the fee is sent to the manager itself and destroyed."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "LP fee-rate changes are applied retroactively to uncollected fees",
+      "severity": "medium",
+      "location": "HookFeeController.sol:111-116 and RevertHookAutoLendActions.sol:211-245",
+      "description": "setLpFeeBps changes one global rate without checkpointing active positions or recording the rate at which fees accrued. _accrueProtocolFee later applies the current hookFeeController.lpFeeBps() to the entire feeDelta collected in that operation, while active time is measured from the prior checkpoint. Thus uncollected LP fees earned before the setter call are charged at the new rate. quoteProtocolFees has the same behavior because it also reads the current _lpFeeBps.",
+      "impact": "Governance can unexpectedly confiscate a larger share of LP fees already earned by a live position, or cause the protocol to lose fees already accrued when the rate is reduced. The result depends on when a position happens to collect rather than when its fees were earned.",
+      "exploit_steps": [
+        "Configure a nonzero lpFeeBps and activate a position.",
+        "Allow the position to accrue LP fees without collecting them.",
+        "Call setLpFeeBps with a materially different rate while the position remains live.",
+        "Collect the position's accumulated fees; _accrueProtocolFee calculates the charge on the full historical feeDelta using the new rate."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Auto-lend fee-rate changes are applied to gains earned before the change",
+      "severity": "medium",
+      "location": "HookFeeController.sol:118-123 and RevertHookAutoLendActions.sol:463-476",
+      "description": "setAutoLendFeeBps changes the global gain fee without recording the rate at deposit time or tracking the time at which lending gains accrued. _processLendingGain reads the current hookFeeController.autoLendFeeBps() when shares are redeemed and applies it to the entire redeemedAmount - originalAmount.",
+      "impact": "A live auto-lend position's entire historical lending gain can be repriced by governance immediately before withdrawal. Increasing the rate transfers more of previously earned yield to the protocol, while decreasing it causes the protocol to lose fees on yield earned under the former rate.",
+      "exploit_steps": [
+        "Configure a nonzero autoLendFeeBps and deposit a position into an ERC4626 lending vault.",
+        "Allow the vault shares to accrue a gain while the position remains lent.",
+        "Change autoLendFeeBps using setAutoLendFeeBps before the position is withdrawn or force-exited.",
+        "Redeem the shares; _processLendingGain applies the new rate to the entire gain, including yield earned before the setter call."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Removing the auto-lend vault silently consumes live deposit triggers",
+      "severity": "medium",
+      "location": "RevertHookConfig.sol:15-23 and RevertHookExecution.sol:111-127",
+      "description": "setAutoLendVault permits an owner to clear a vault by setting it to address(0), but does not update or disable existing AUTO_LEND position configurations. When an AUTO_LEND trigger fires, _afterSwap pops the trigger before dispatch. _handleAutoLend then calls autoLendDeposit; if the global vault mapping is empty, autoLendDeposit only emits failure events and returns. There is no trigger requeue or rearming path in this failure branch.",
+      "impact": "Changing or removing the global vault while positions are live permanently removes the fired AUTO_LEND deposit trigger. The position remains configured but will no longer automatically lend when it leaves range; restoring the vault mapping alone does not restore the consumed trigger. Users must manually reconfigure the position.",
+      "exploit_steps": [
+        "Configure an AUTO_LEND position while a valid vault V1 is registered for the relevant token.",
+        "Ensure the position is armed and has a future deposit trigger.",
+        "Call setAutoLendVault(token, address(0)), or replace the mapping with a configuration that is unavailable to the existing position.",
+        "Move the pool price across the position's deposit trigger.",
+        "The callback pops the trigger, autoLendDeposit finds no vault and returns, and no code re-inserts the trigger; the automation is thereafter inactive until manual reconfiguration."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Invalid live routes can consume automation triggers and disable actions",
+      "severity": "medium",
+      "location": "HookRouteController.sol:37-49 and RevertHookExecution.sol:129-148",
+      "description": "setRoute validates only token inequality, fee bounds, and tick-spacing bounds. It does not verify that the resulting PoolKey is initialized or usable. A live position's action resolves to the newly configured route, and an uninitialized route causes _validateSwapPoolPrice to revert because getSlot0 returns a zero price. Trigger handlers remove or pop their triggers before dispatch and do not reinsert them when the delegated action fails.",
+      "impact": "A route update to an uninitialized or otherwise unusable pool causes AUTO_RANGE, AUTO_EXIT, or related trigger actions to fail. Because the trigger was consumed before the failure, the position can lose its automation permanently, even after governance later fixes the route, until the owner manually reconfigures it.",
+      "exploit_steps": [
+        "Create a live position with an armed AUTO_RANGE or AUTO_EXIT trigger.",
+        "Call setRoute for the position's token direction using valid fee and tick-spacing values for a pool that has not been initialized.",
+        "Move the source pool across the position's trigger.",
+        "The trigger is popped or removed, the route action reaches _validateSwapPoolPrice and reverts on the zero slot-0 price, and the failure is caught by the dispatcher.",
+        "Observe that the trigger is not requeued; subsequent swaps no longer execute that automation trigger."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Fee-rate changes retroactively reprice live accruals",
+      "severity": "medium",
+      "location": "HookFeeController.sol:setLpFeeBps; HookFeeController.sol:setAutoLendFeeBps; RevertHookAutoLendActions.sol:_accrueProtocolFee; RevertHookAutoLendActions.sol:_processLendingGain",
+      "description": "Changing lpFeeBps does not checkpoint active positions. When a position later collects, _accrueProtocolFee applies the newly configured rate to the entire feeDelta accumulated since lastCollect, including fees earned before the setter call. Likewise, _processLendingGain applies the current autoLendFeeBps to the entire redemption gain, without recording the fee rate at deposit or during the accrual period.",
+      "impact": "Governance can set lpFeeBps to zero immediately before a live position collects and permanently eliminate protocol fees on the prior accrual period, or raise it and overcharge users for historical fees. The same issue lets a live auto-lend position's pre-change yield be charged at a post-change auto-lend fee rate.",
+      "exploit_steps": [
+        "Activate a position and let it accrue LP fees while lpFeeBps is set to a nonzero value.",
+        "Before the position performs its next fee-collecting liquidity operation, call setLpFeeBps with zero or another different rate.",
+        "Trigger the collection. _accrueProtocolFee reads the new rate and applies it to all fees in feeDelta since lastCollect, including fees earned before the change.",
+        "Alternatively, deposit into auto-lend, allow the vault share value to increase, change autoLendFeeBps, and then call autoLendForceExit or trigger autoLendWithdraw; the new rate is applied to the full historical gain."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Changing the protocol recipient redirects already-accrued fees",
+      "severity": "medium",
+      "location": "HookFeeController.sol:setProtocolFeeRecipient; RevertHookAutoLendActions.sol:takeProtocolFees; RevertHookAutoLendActions.sol:_sendLendingProtocolFee; RevertHookSwapActions.sol:_settleSwapDeltas",
+      "description": "The recipient is stored only as one global mutable address. No recipient is associated with an LP fee accrual or an auto-lend position. takeProtocolFees, _sendLendingProtocolFee, and _settleSwapDeltas read the current protocolFeeRecipient at settlement time, so fees that were earned or generated under the previous recipient are sent to the newly configured recipient.",
+      "impact": "A recipient change while positions have uncollected LP fees or unrealized auto-lend gains reallocates historical protocol revenue to the new address. The old recipient cannot claim those fees, while the new recipient receives value generated before it was configured.",
+      "exploit_steps": [
+        "Configure protocolFeeRecipient as account A and activate a position.",
+        "Allow the position to accrue LP fees without collecting them, or allow an auto-lend position to accrue an unrealized gain.",
+        "Call setProtocolFeeRecipient with account B before the collection or redemption.",
+        "Collect the LP fees or redeem the auto-lend shares; the fee settlement reads account B and pays B for the entire historical amount."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Auction and lease pools accept protocol recipients with no claim path",
+      "severity": "medium",
+      "location": "HookAuctionController.sol:configurePool (lines 417-426); HookLeaseController.sol:configurePool (lines 527-537)",
+      "description": "Both pool configuration functions reject zero, the hook, the controller, and the PoolManager, but do not require protocolFeeRecipient to be an externally callable account or reject other protocol contracts. Protocol fees are credited to protocolFeesAccrued[currency][protocolFeeRecipient], and claimProtocolFees can only be called by that exact recipient. A contract such as HookRouteController has no function that invokes claimProtocolFees on behalf of itself.",
+      "impact": "If governance configures a non-claimable contract as recipient, every subsequently accrued auction or rent protocol fee is permanently locked. Reconfiguring the pool does not migrate the old protocolFeesAccrued entry, and there is no rescue function for it.",
+      "exploit_steps": [
+        "Deploy or identify a contract such as HookRouteController, which has no function capable of calling claimProtocolFees on itself.",
+        "Configure an auction or lease pool with that contract as protocolFeeRecipient; the validation accepts it.",
+        "Generate protocol fees by materializing an auction bid or accruing lease rent.",
+        "The controller credits protocolFeesAccrued[currency][routeController]. An externally owned account cannot claim it because msg.sender is different, and the route controller has no call path to invoke claimProtocolFees.",
+        "Reconfigure or wind down the pool if desired; the old mapping entry remains stranded permanently."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Fee controller construction can install the PositionManager as recipient",
+      "severity": "medium",
+      "location": "HookFeeController.sol:constructor (lines 53-61); HookFeeController.sol:_validateProtocolFeeRecipient (lines 181-202)",
+      "description": "The fee controller is designed to be deployed before the hook. During construction, _hookAddressGetter performs a staticcall to the not-yet-deployed hook and returns address(0) when there is no code. Consequently, the constructor does not reject the actual future PositionManager address even though the post-deployment setter would reject it once the hook exposes positionManager(). The configured recipient is then used for direct fee transfers.",
+      "impact": "A deployment-time configuration can direct swap and auto-lend protocol fees to the PositionManager. The PositionManager's permissionless sweep path allows another user to take the balance, permanently losing protocol fees. There is no recovery after the fees have been swept.",
+      "exploit_steps": [
+        "Before deploying the hook, deploy HookFeeController with the future hook address and the PositionManager address as protocolFeeRecipient.",
+        "The constructor's hook staticcall sees no hook code, returns address(0), and accepts the invalid recipient.",
+        "Deploy the hook and wire the fee controller.",
+        "Trigger a hook-managed swap or redeem an auto-lend position that generates protocol fees.",
+        "The fee sidecar transfers the fee directly to the PositionManager, after which an arbitrary user invokes its permissionless sweep and receives the protocol funds."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Unbounded trigger arrays enable front-run gas griefing and trigger starvation",
+      "severity": "medium",
+      "location": "TickLinkedList.sol:97-100 and TickLinkedList.sol:254-269; RevertHookTriggers.sol:363-374; RevertHookCallbacks.sol:125-163",
+      "description": "Trigger registrations at the same tick are stored in an unbounded tokenId array. Every insertion linearly scans the entire active array in _addToTickMapping, and removals likewise linearly scan it in _removeFromTickMapping. There is no per-tick or per-pool registration limit. In addition, afterSwap processes at most _MAX_EXECUTIONS_PER_SWAP (32) token IDs, so all registrations at a fired tick are processed in insertion order across multiple swaps.",
+      "impact": "An attacker can front-run a user's position configuration by creating many positions with an identical aligned trigger tick, causing the victim's setPositionConfig or trigger update to require an O(N) storage scan and eventually exceed the block gas limit. If the victim's trigger is appended after the attacker's entries, the attacker can also delay the victim's automation for roughly N/32 subsequent swaps while the attacker-controlled entries consume the per-swap execution budget. This can deny or materially delay auto-exit, auto-range, auto-lend, or auto-leverage actions for positions sharing the saturated tick.",
+      "exploit_steps": [
+        "Choose a configured pool and an aligned future lower or upper trigger tick that is not currently satisfied.",
+        "Mint many positions across many accounts in that pool, keep each position above the minimum automation value, and configure each with a trigger at the same tick. Each configuration appends a token ID to the same TickLinkedList tokenIds array.",
+        "Continue until the active array is large enough that the linear _addToTickMapping scan approaches or exceeds the transaction block gas limit.",
+        "Front-run a victim's setPositionConfig transaction that uses the saturated tick; the trigger insertion or update scans the attacker's entire array and reverts out of gas.",
+        "Alternatively, configure the victim successfully after the attacker entries, then move the pool across the tick. afterSwap pops only 32 entries per swap, so the attacker entries are dispatched first and the victim's trigger is postponed until enough later swaps process the queue."
+      ],
+      "lens": "adversarial#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Winner views ignore the live executor denylist",
+      "severity": "medium",
+      "location": "HookAuctionController.sol:622-647; HookLeaseController.sol:782-793",
+      "description": "Both rollover-aware winner views return the configured discounted fee without checking executorDenied. getActiveWinner returns the active bidder, executor, bid, and discounted fee whenever auction.bid != 0, while getActiveLessee returns the lessee and discounted fee whenever the lease is solvent. However, beforeSwap re-reads executorDenied and withholds the fee override from a denied executor. The views therefore claim that a denied executor receives the discount even though the execution path has already revoked it.",
+      "impact": "Integrators, keepers, and users relying on these views can route swaps through an executor believing the discounted fee is active, while the hook charges the normal LP fee. Monitoring and accounting systems can also incorrectly report the active winner/lessee and expected fee after governance denial.",
+      "exploit_steps": [
+        "Configure a pool and install an admitted executor as the auction winner or active lease executor.",
+        "Have the hook owner call setExecutorDenied(executor, true).",
+        "Call getActiveWinner for the auction pool or getActiveLessee for the lease pool; the view still returns the executor and discounted lpFee.",
+        "Submit a swap through that executor based on the returned view.",
+        "beforeSwap checks executorDenied and returns no fee override, so the swap pays the normal pool fee despite the view reporting the discount."
+      ],
+      "lens": "temporal_staleness#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Constructor bypass allows protocol fees to be sent to the permissionless PositionManager sweep balance",
+      "severity": "medium",
+      "location": "HookFeeController.sol:53-61, HookFeeController.sol:181-201",
+      "description": "The constructor validates the initial protocol fee recipient through _validateProtocolFeeRecipient(), but that validation discovers the hook's PoolManager and PositionManager only through tolerant staticcalls. When the controller is deployed before the hook, as the code comments explicitly describe, the hook has no runtime code and both getter calls return address(0). Consequently, the constructor accepts the PositionManager as _protocolFeeRecipient even though setProtocolFeeRecipient() would reject it after deployment. Swap and auto-lend protocol fees are then sent directly to that PositionManager address, whose balance can be permissionlessly swept by any caller.",
+      "impact": "If the controller is initialized with the PositionManager as the fee recipient, an attacker can steal all subsequently accrued direct-send protocol fees. The same misconfiguration with the PoolManager destroys the fees instead.",
+      "exploit_steps": [
+        "Deploy HookFeeController before the hook, passing the PositionManager address as protocolFeeRecipient_. At construction time the hook getter staticcalls return no code and the recipient passes validation.",
+        "Deploy/configure the hook and configure nonzero swap or auto-lend protocol fees.",
+        "Cause an automation swap or auto-lend withdrawal to accrue protocol fees; the hook sends those fees to the PositionManager.",
+        "Call the PositionManager's permissionless SWEEP path for the fee currency and direct the swept balance to the attacker's address."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "First LP-fee collection permanently bypasses the time-weighted protocol fee",
+      "severity": "medium",
+      "location": "RevertHookAutoLendActions.sol:_accrueProtocolFee",
+      "description": "The function sets `state.lastCollect = currentTime` and clears `state.accumulatedActiveTime` before checking whether `lastCollect` is zero. When the first collection occurs, `feeTime` is calculated as zero (`lastCollect == 0 ? 0 : currentTime - lastCollect`), so the function returns `(0, 0)` and permanently discards the active time accumulated since activation. No code path initializes `lastCollect` when a position is activated, so every position's first fee collection skips the configured `lpFeeBps` charge.",
+      "impact": "The protocol loses its configured share of all LP fees collected by a position during its entire initial active period. The position owner receives or compounds the fees without the intended protocol fee, and the discarded active-time accounting cannot be recovered by later collections.",
+      "exploit_steps": [
+        "Configure a position with a nonzero automation mode and a nonzero `HookFeeController.lpFeeBps` so `_activatePosition` sets `lastActivated` while `lastCollect` remains zero.",
+        "Leave the position active while it accrues positive LP fees, without performing any prior fee collection.",
+        "Call the permissionless `autoCollect` path, or otherwise perform the position's first liquidity operation that invokes `_takeProtocolFees` with a positive `feeDelta`.",
+        "`_accrueProtocolFee` computes `feeTime = 0` because `lastCollect == 0`, resets `accumulatedActiveTime`, and returns zero protocol fees.",
+        "Collect or compound the positive LP fees; the protocol receives no fee for the entire period before this first collection, and subsequent collections cannot recover it."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "",
+      "poc": null
+    }
+  ]
+}

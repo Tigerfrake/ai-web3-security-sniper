@@ -1,0 +1,1242 @@
+{
+  "_meta": {
+    "target": "/home/tigefrake/Documents/Web3/Contests/Sherlock/Onlend/Onlend__onlend-contracts/src",
+    "codebase_chars": 618235,
+    "mode": "lenses-judged",
+    "model": "openai/gpt-5.6-luna"
+  },
+  "findings": [
+    {
+      "title": "Partial liquidation can transfer an entire pool share for a one-unit underlying seizure",
+      "severity": "high",
+      "location": "pool/CollateralisableBorrowablePool.sol:238-248 (_seizeCollateral)",
+      "description": "Borrowable collateral is represented by whole pool shares, but liquidation requests are denominated in underlying units. `_seizeCollateral` calculates `shares = previewWithdraw(assets)`, burns that many collateral-token units, transfers the entire number of pool shares, and returns the requested `assets` unchanged. When one share is worth more than one underlying base unit, `previewWithdraw(1)` rounds up to one share even though that share may represent hundreds or thousands of underlying units. The liquidation engine prices the seizure as only one underlying unit, so its entitlement and post-liquidation health checks do not account for the extra share value actually transferred.",
+      "impact": "A liquidator can receive substantially more collateral value than the liquidation engine approved. The engine may believe collateral remains after a partial seizure while the pool has actually transferred the only whole share, leaving the violator undercollateralized or creating bad debt. If bad-debt socialisation is enabled, the unbacked remaining debt is written off against pool depositors. Even without socialisation, the violator loses excess collateral and the pool retains unrecovered debt.",
+      "exploit_steps": [
+        "Use a CollateralisableBorrowablePool whose share price has risen above one underlying base unit per share, for example through accrued interest.",
+        "Ensure a borrower has one escrowed pool share as collateral, so `collateralOf` reports a large underlying amount such as 1,000 units, and give the borrower slightly more than that amount of debt so the loan is liquidatable.",
+        "Call the target-health liquidation engine with a collateral request of 1 underlying unit and a borrow repayment request of 1 underlying unit. Configure the amounts so the entitlement, target-health, and dust checks pass; those checks operate on the modeled 1-unit seizure.",
+        "During LendingCore liquidation, `_seizeCollateral` calls `previewWithdraw(1)`, which rounds up to 1 share, burns the violator's one collateral token, and transfers the entire share to the liquidator.",
+        "The liquidator receives the share worth approximately 1,000 units while paying for and receiving credit for only 1 unit. The modeled loan still appears to retain 999 collateral units, although the actual share position is empty."
+      ],
+      "lens": "math_precision#1",
+      "judge_note": "1 pass(es): math_precision#1. Condition: A borrowable collateral pool has shares worth more than one underlying base unit and a partial liquidation requests a smaller underlying amount. previewWithdraw rounds the requested seizure up to a whole share, but the liquidation engine prices the seizure using only the requested underlying amount. A liquidator can thus receive a substantially more valuable share than the collateral and health calculations account for.",
+      "poc": null
+    },
+    {
+      "title": "Partial repayments can transfer assets without reducing debt",
+      "severity": "medium",
+      "location": "pool/lib/InterestMath.sol:67-75; pool/abstract/Borrowable.sol:493-499",
+      "description": "Borrowable computes the scaled debt to burn with `toScaledRepayment(amount, borrowIndex)`, which rounds down. When `amount * 1e18 < borrowIndex`, the result is zero. The pool nevertheless transfers the nonzero `repayment` from the caller before invoking `IDebtToken.burn`. `DebtToken.burn` only rejects a raw zero amount, and `MultiInterestDebtToken._burnDebt` permits a zero scaled amount, so the caller's assets are received while the borrower's debt and aggregate debt remain unchanged.",
+      "impact": "A liquidator can submit repeated small repayments that do not reduce the violator's debt but still seize collateral. With bad-debt socialisation enabled, the liquidator can drain collateral through such partial liquidations and cause the unchanged remaining debt to be written off, creating protocol losses. The same flaw also causes ordinary users or third parties to lose repayment assets without receiving any debt reduction.",
+      "exploit_steps": [
+        "Use a borrowable pool whose debt index has grown above 1e18, and create or wait for a liquidatable loan.",
+        "Submit a TargetHealthLiquidationEngine request with a nonzero borrow repayment smaller than `borrowIndex / 1e18` and a collateral seizure whose value is covered by that repayment under the configured bonus.",
+        "LendingCore accepts the request because the engine models the requested repayment as reducing the debt, but Borrowable transfers the repayment amount and `toScaledRepayment` returns zero.",
+        "The debt token burns zero scaled debt, leaving the violator's debt unchanged while the requested collateral is transferred to the liquidator.",
+        "Repeat the liquidation while collateral remains. If the last collateral is removed and socialisation is enabled, LendingCore writes off the remaining debt even though the liquidator never reduced it."
+      ],
+      "lens": "accounting#1, lifecycle#2, math_precision#1, math_precision#2, adversarial#1, edge_case_boundary#1, edge_case_boundary#2",
+      "judge_note": "7 pass(es): accounting#1, lifecycle#2, math_precision#1, math_precision#2, adversarial#1, edge_case_boundary#1, edge_case_boundary#2. Condition: The borrow index is above 1e18 and the repayment is smaller than one scaled debt unit; liquidation must also be permitted for the affected loan. Repayment transfers the requested underlying before floor-converting it to scaled debt, and a zero scaled amount is accepted by the debt token. In liquidation, the engine and LendingCore can treat the nonzero transfer as repayment and seize collateral even though no debt was burned.",
+      "poc": null
+    },
+    {
+      "title": "Permissionless fee claims can perpetuate stale fee and interest-rate configuration",
+      "severity": "medium",
+      "location": "pool/abstract/Borrowable.sol:196-225",
+      "description": "claimFeeShares() calls _accrueInterest(), claims the stored fee shares, and mints them, but never calls _updateInterestRates(). The cached _fixedFeeBps, _splitFeeBps, and debt-token borrow rates are refreshed only by _updateInterestRates(), while _accrueInterest() applies the cached values. Consequently, after an administrator changes the fee registry or the IRM configuration, a permissionless claim continues accruing subsequent interest under the old cached configuration until some other caller performs a rate update.",
+      "impact": "An attacker can repeatedly call claimFeeShares() after each accrual period to keep a newly increased Onlend fee or borrow rate from taking effect in an otherwise inactive pool. This can deny fee revenue and allow debt to accrue at a stale lower rate. The attack remains effective until another user or operator calls syncInterestRate() or performs another operation that updates rates.",
+      "exploit_steps": [
+        "Deploy or use a Borrowable pool whose cached fee configuration and borrow rate are lower than the configuration that will be installed in the fee registry or IRM.",
+        "Have the authorized administrator update the fee registry or IRM configuration.",
+        "Wait until interest accrues, then call the permissionless claimFeeShares() function. _accrueInterest() uses the old cached fee and borrow-rate values, and the missing _updateInterestRates() leaves those values cached.",
+        "Repeat claimFeeShares() after each subsequent accrual interval. Each claim realizes interest without refreshing the new configuration, so the old fee/rate remains active.",
+        "The stale configuration ends only when a different caller invokes syncInterestRate() or another pool operation that reaches _updateInterestRates()."
+      ],
+      "lens": "accounting#1, accounting#2, lifecycle#1, lifecycle#2, math_precision#1, external_calls#1, admin_config#1, adversarial#2, temporal_staleness#1, temporal_staleness#2",
+      "judge_note": "10 pass(es): accounting#1, accounting#2, lifecycle#1, lifecycle#2, math_precision#1, external_calls#1, admin_config#1, adversarial#2, temporal_staleness#1, temporal_staleness#2. Condition: The fee registry or a stateful/utilization-sensitive IRM changes while fee claims are the only pool operations and claims accrue nonzero fee shares. claimFeeShares accrues interest and advances the debt-token timestamp but omits _updateInterestRates, leaving cached IRM rates and Onlend fee parameters stale. Repeated permissionless claims can therefore defer a rate or fee change and cause fee leakage or undercharged interest.",
+      "poc": null
+    },
+    {
+      "title": "Aggregate debt rounds down relative to the sum of account debts",
+      "severity": "medium",
+      "location": "pool/debt/MultiInterestDebtToken.sol:375-399, balanceOf() and totalSupply()",
+      "description": "Individual account debt is calculated as ceil(scaledBalance * borrowIndex / 1e18) in balanceOf(), while totalSupply() calculates ceil(totalScaledDebt * borrowIndex / 1e18) once for the aggregate bucket. Since ceil(x) is not additive, totalSupply() can be lower than the sum of all account balances. For example, with two accounts each holding scaled debt 1 and a borrow index of 1.5e18, each balanceOf() returns 2 while totalSupply() returns ceil(2 * 1.5) = 3, leaving one unit of debt unaccounted for.",
+      "impact": "Borrowable.totalAssets(), exposure caps, and other pool accounting that rely on totalDebt() understate the debt actually owed by borrowers. The discrepancy can be amplified by creating many small debt positions and causes the pool's share price and depositor claims to understate accrued debt until repayments settle the individual rounded balances, redistributing value between depositors who exit before and after those repayments.",
+      "exploit_steps": [
+        "Create a pool using MultiInterestDebtToken and borrow from it on at least two distinct accounts while the borrow index is 1e18, so each account receives one unit of scaled debt.",
+        "Allow interest to accrue until the assigned IRM's borrow index is 1.5e18 (or any index where the per-account ceiling does not aggregate exactly).",
+        "Query each account's debt: balanceOf(account1) and balanceOf(account2) each return ceil(1 * 1.5) = 2.",
+        "Query totalSupply(): it returns ceil((1 + 1) * 1.5) = 3 instead of the sum of account debts, 4.",
+        "Use the pool while this state persists: totalDebt() and totalAssets() account for only 3 units of debt, and an exiting depositor receives a share price based on that understated total rather than the 4 units recoverable from the borrowers."
+      ],
+      "lens": "accounting#2",
+      "judge_note": "1 pass(es): accounting#2. Condition: Multiple accounts in an IRM bucket have small scaled balances and the borrow index produces nonintegral per-account debt. Account balances round each debt position up separately, while totalSupply rounds the aggregate bucket once, so aggregate debt can be lower than the sum owed by borrowers. Pool asset, cap, and share-price accounting that relies on totalDebt can consequently be understated.",
+      "poc": null
+    },
+    {
+      "title": "Replacing NodeOracle's node manager can orphan every live pool mapping",
+      "severity": "medium",
+      "location": "oracle/NodeOracle.sol:setNodeManager and _setNodeManager",
+      "description": "setNodeManager validates only ERC-165 support for INodeManager. It does not verify that the replacement manager contains or can process any node IDs already stored in _poolNodes. getPrice continues sending those old IDs to the new manager.",
+      "impact": "Switching to a valid but differently populated node manager makes price reads revert with NodeNotRegistered for existing pools. Loan health checks, liquidations, withdrawals, and borrows that depend on those prices revert, potentially locking live collateral and preventing liquidations until the original manager or an equivalent registry is restored.",
+      "exploit_steps": [
+        "Configure NodeOracle with manager A and assign a valid node ID from A to a live pool P.",
+        "Deploy or select manager B that supports INodeManager but does not contain P's node ID.",
+        "Call setNodeManager(B) using NODE_UPDATER_ROLE.",
+        "Call a LendingCore operation such as withdrawCollateral, borrow, or liquidate for a position involving P.",
+        "NodeOracle.getPrice calls B.process(oldNodeId), which reverts because the mapping was not migrated or revalidated."
+      ],
+      "lens": "lifecycle#2, admin_config#1, admin_config#2",
+      "judge_note": "3 pass(es): lifecycle#2, admin_config#1, admin_config#2. Condition: A trusted updater replaces the node manager with a valid manager that does not contain equivalent definitions for existing node IDs. Existing pool-to-node mappings are retained when the manager is replaced, but node registration is manager-local. Price reads can therefore revert for every affected pool, blocking health checks, borrowing, withdrawals, and liquidations.",
+      "poc": null
+    },
+    {
+      "title": "Zero-valued debt oracle prices bypass collateral checks",
+      "severity": "medium",
+      "location": "loan/FactorLoanEvaluator.sol:239-259; oracle/node-manager/lib/nodes/AggregatorV3Node.sol:30-40",
+      "description": "FactorLoanEvaluator treats a loan as maximally healthy whenever effectiveBorrow is zero. OracleConsumer's conversion preserves a zero price, while AggregatorV3Node explicitly accepts an oracle answer of zero and returns a zero price. The same condition can arise from a VaultSharePriceNode rate rounding down to zero for a sufficiently cheap share. Consequently, a nonzero debt position can be valued as zero instead of causing the oracle read or health check to fail.",
+      "impact": "If the configured debt asset has a zero-valued oracle price, an attacker can borrow pool liquidity without collateral because the resulting loan health is type(uint256).max. The pool can lose all available idle liquidity, and the zero price also bypasses USD-denominated exposure caps.",
+      "exploit_steps": [
+        "Configure a FactorLoanEvaluator and active borrowable pool whose debt asset is priced through an oracle path that returns zero, such as an AggregatorV3 feed with answer 0 or a VaultSharePriceNode whose convertToAssets result rounds to zero.",
+        "Ensure the pool has idle liquidity and the attacker has no collateral.",
+        "Call LendingCore.borrow for an amount no greater than the pool's idle liquidity.",
+        "The evaluator computes effectiveBorrow as zero and returns maximum health at FactorLoanEvaluator.sol:258, so LendingCore accepts the borrow and transfers the assets to the attacker.",
+        "Repeat against the pool or other pools using the same zero-valued debt asset until available liquidity is drained."
+      ],
+      "lens": "math_precision#2, edge_case_boundary#1, edge_case_boundary#2",
+      "judge_note": "3 pass(es): math_precision#2, edge_case_boundary#1, edge_case_boundary#2. Condition: The configured oracle path returns a zero price, either from an AggregatorV3 answer of zero or from vault-share exchange-rate rounding. Zero-valued AggregatorV3 and vault-share prices are propagated into FactorLoanEvaluator, which treats any zero effective borrow value as maximum health. Nonzero debt can consequently bypass collateral checks, liquidation, and related value caps.",
+      "poc": null
+    },
+    {
+      "title": "Live evaluator replacement can bypass collateral checks or freeze positions",
+      "severity": "medium",
+      "location": "lending-core/LendingCore.sol:setLoanEvaluator",
+      "description": "setLoanEvaluator checks only ERC-165 support for ILoanEvaluator and performs no compatibility or migration check against existing pools and positions. Legitimate evaluators with radically different semantics are accepted, including NoCollateralLoanEvaluator, which always reports maximum health, and a FactorLoanEvaluator that lacks factor entries for already-listed pools.",
+      "impact": "Replacing a collateral evaluator with NoCollateralLoanEvaluator lets existing borrowers withdraw all collateral and borrow more without any health restriction, leaving pool lenders with uncollateralised debt. Replacing it with an incompletely configured FactorLoanEvaluator makes health checks revert, freezing withdrawals, new borrows, and liquidations for affected positions.",
+      "exploit_steps": [
+        "Create a LendingCore with a live collateralisable pool and an account holding collateral-backed debt.",
+        "Deploy a NoCollateralLoanEvaluator clone and call setLoanEvaluator(noCollateralEvaluator) using LOAN_UPDATER_ROLE.",
+        "The borrower calls withdrawCollateral for all of its collateral; _requireLoanHealthy calls the new evaluator, which returns true unconditionally.",
+        "The borrower can also call borrow without collateral, because the post-borrow health check still returns true.",
+        "Alternatively, set the evaluator to a valid FactorLoanEvaluator with no factor entry for an existing pool; subsequent health checks revert with PoolUnknown and prevent risk-sensitive operations."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "1 pass(es): admin_config#1. Condition: A trusted loan updater replaces the live evaluator without ensuring semantic compatibility and complete configuration for existing pools. setLoanEvaluator validates only ERC-165 support, so a live core can be switched to an evaluator that treats all loans as healthy or reverts for existing pools. This can permit uncollateralized borrowing or freeze health-dependent operations.",
+      "poc": null
+    },
+    {
+      "title": "Stateful IRMs can be added with an unusable borrow-rate caller",
+      "severity": "medium",
+      "location": "pool/irm/ComposedIRM.sol:initialize and pool/debt/MultiInterestDebtToken.sol:_addIrm",
+      "description": "ComposedIRM.initialize accepts any borrowRateCaller, including address(0) or an address unrelated to the MultiInterestDebtToken that will call it. MultiInterestDebtToken._addIrm validates only IIRM ERC-165 support and does not verify that borrowRate() can be called by this debt token. ComposedIRM's borrowRate is protected by onlyBorrowRateCaller, so a mismatched caller makes every rate update revert.",
+      "impact": "Adding such an IRM to a live debt token can make all pool operations that refresh rates revert, including deposits, repayments, withdrawals, borrowing, and liquidations. The failure occurs even when the bad IRM has no debt because _updateBorrowRates iterates over every supported IRM.",
+      "exploit_steps": [
+        "Deploy a ComposedIRM clone with valid module parameters but borrowRateCaller set to address(0), or to an address other than the MultiInterestDebtToken.",
+        "Call MultiInterestDebtToken.addIrm(badIrm, priority) using IRM_UPDATER_ROLE; the interface check succeeds.",
+        "Trigger any Borrowable pool operation that calls _updateInterestRates.",
+        "MultiInterestDebtToken._updateIrmBorrowRate calls badIrm.borrowRate, but ComposedIRM's onlyBorrowRateCaller check rejects the debt token.",
+        "The pool operation reverts until the invalid IRM is removed or otherwise replaced."
+      ],
+      "lens": "admin_config#1, admin_config#2",
+      "judge_note": "2 pass(es): admin_config#1, admin_config#2. Condition: A trusted deployer/configurator initializes ComposedIRM or AdaptiveCurveBorrowRate with a zero or non-debt-token borrow-rate caller. Rate modules restrict stateful borrowRate calls to the configured caller, but the wiring is not validated against the MultiInterestDebtToken. An invalid caller causes every pool rate refresh that reaches the module to revert, blocking ordinary pool operations.",
+      "poc": null
+    },
+    {
+      "title": "Adaptive borrow rates are manipulable with temporary liquidity",
+      "severity": "medium",
+      "location": "pool/irm/modules/borrow-rate/AdaptiveCurveBorrowRate.sol:197-218; pool/abstract/Borrowable.sol:597-600",
+      "description": "AdaptiveCurveBorrowRate adapts its target rate from the instantaneous utilization supplied on every stateful `borrowRate` call. Borrowable invokes that stateful call from permissionless operations such as deposits, withdrawals, and `syncInterestRate`, with no averaging or manipulation resistance. An attacker can temporarily add a large amount of liquidity, trigger a rate update while utilization is low, and remove the liquidity in the same transaction. The subsequent high-utilization update has zero elapsed time and therefore preserves the depressed target rate.",
+      "impact": "A borrower can repeatedly force the adaptive target rate downward immediately before an accrual period, reducing interest paid on outstanding debt. Depositors lose the corresponding interest yield. The manipulation is inexpensive when the attacker can use temporary capital or a flash-funded deposit and can be repeated whenever sufficient time has passed for target adaptation.",
+      "exploit_steps": [
+        "Use a pool configured with an AdaptiveCurveBorrowRate module and maintain outstanding debt while utilization is high.",
+        "Temporarily deposit a large amount of the pool asset, using external capital or a flash-funded position, so the pool's accounted idle liquidity makes utilization fall below the target.",
+        "Let the deposit operation's `_updateInterestRates` call AdaptiveCurveBorrowRate with the low utilization; the module adapts its target downward over the elapsed period and records the low utilization.",
+        "Withdraw the temporary deposit in the same block. The withdrawal updates rates again, but no time has elapsed, so the target remains depressed while utilization returns to its prior high level.",
+        "Keep the debt outstanding and allow interest to accrue at the manipulated lower target rate, or repeat the temporary-liquidity cycle before later updates."
+      ],
+      "lens": "adversarial#1",
+      "judge_note": "1 pass(es): adversarial#1. Condition: A pool uses AdaptiveCurveBorrowRate and an attacker can obtain temporary liquidity to trigger low- and then high-utilization updates in the same transaction. The adaptive target is updated from instantaneous utilization, and the second update has zero elapsed time. Temporary liquidity can therefore depress the target before utilization rises, reducing subsequent borrowing rates until the model adapts.",
+      "poc": null
+    },
+    {
+      "title": "Zero-valued borrowable collateral can bypass bad-debt liquidation and later be withdrawn",
+      "severity": "medium",
+      "location": "lending-core/LendingCore.sol:443-452; pool/collateral/BorrowableCollateralToken.sol:46-53",
+      "description": "LendingCore.loanOf() includes collateral only when pool.collateralOf(account) is nonzero, and the socialisation branch treats loanAfter.collaterals.length == 0 as proof that the violator has no collateral. For BorrowableCollateralToken, collateralBalanceOf() is IERC4626(pool()).convertToAssets(balanceOf(account)), rounded down. Therefore, a nonzero escrowed share balance whose current conversion rounds to zero is omitted from the loan entirely. During a TargetHealthLiquidationEngine liquidation, an attacker can request a small nonzero repayment with no collateral seizure; the engine accepts this when the projected loan has no collateral, and LendingCore then writes off all remaining debt because the omitted share balance makes loanAfter.collaterals empty. The collateral-token shares are never burned and remain withdrawable.",
+      "impact": "When socialiseBadDebt is enabled, an attacker who holds debt and borrowable-collateral shares that currently round to zero can cause nearly all of their debt to be written off while retaining the shares. The loss is charged to pool depositors. If the pool share price later recovers, the retained shares can become materially valuable, making the attacker\u2019s retained collateral more than mere dust.",
+      "exploit_steps": [
+        "Use a CollateralisableBorrowablePool with socialiseBadDebt enabled and a TargetHealthLiquidationEngine configured as the LendingCore liquidation engine.",
+        "Obtain borrowable collateral shares and borrow against them while their convertToAssets value is nonzero and the loan is initially valid.",
+        "Cause or wait for the pool share price to fall sufficiently that the attacker\u2019s nonzero collateral-token balance converts to zero underlying units under BorrowableCollateralToken.collateralBalanceOf(). This can occur after a pool loss or bad-debt write-off.",
+        "Call LendingCore.liquidate() against the attacker\u2019s own account, requesting no collateral positions and a small nonzero repayment for one borrow position.",
+        "TargetHealthLiquidationEngine resolves no collateral seizure, accepts the small repayment because the collateral entitlement is zero, and leaves remaining collateral and debt arrays empty/nonzero respectively.",
+        "LendingCore repays the small amount, sees loanAfter.collaterals.length == 0, and calls writeOffDebt() for the remaining debt.",
+        "After the debt is written off, withdraw the still-held collateral shares through withdrawCollateral(). Any subsequent recovery in the pool share price benefits the attacker while the written-off debt remains a loss to depositors."
+      ],
+      "lens": "adversarial#1, adversarial#2",
+      "judge_note": "2 pass(es): adversarial#1, adversarial#2. Condition: A borrowable pool's share price is below one underlying base unit, the violator has nonzero shares whose conversion rounds to zero, and bad-debt socialization is enabled. LendingCore omits such share balances because collateralOf rounds them to zero, then may treat the loan as collateral-free and write off its debt without burning the shares. Splitting dust shares across accounts can retain collateral that may become valuable if the share price recovers.",
+      "poc": null
+    },
+    {
+      "title": "Staleness circuit breaker accepts an unchecked stale fallback",
+      "severity": "medium",
+      "location": "oracle/node-manager/lib/nodes/StalenessCircuitBreakerNode.sol:34-38",
+      "description": "When the primary output exceeds the staleness tolerance, the node immediately returns the optional fallback output without checking the fallback timestamp or recursively enforcing its freshness. A fallback AggregatorV3, constant, or external node can therefore be arbitrarily old while still being accepted as the current price.",
+      "impact": "During a primary-feed outage or stale period, lending valuations can silently switch to an old price. If the fallback overvalues collateral, an attacker can borrow or withdraw against collateral at a price that is no longer realizable, causing losses to pool depositors.",
+      "exploit_steps": [
+        "Configure a staleness circuit breaker with a primary price feed and a fallback feed whose last observation is sufficiently old.",
+        "Allow the primary feed to become stale while the fallback remains unchanged.",
+        "Wait for the primary output timestamp to fall outside the configured tolerance.",
+        "Call the oracle through the lending evaluator; the circuit breaker returns the stale fallback instead of reverting.",
+        "Borrow the maximum amount or withdraw collateral using the inflated fallback valuation, leaving the pool with undercollateralised debt."
+      ],
+      "lens": "temporal_staleness#1",
+      "judge_note": "1 pass(es): temporal_staleness#1. Condition: The primary oracle output is stale and the configured fallback output is also stale or otherwise overvalues collateral. StalenessCircuitBreakerNode checks freshness only for the primary and returns the fallback without validating it. During a primary outage, an old fallback price can therefore be used for borrowing and liquidation decisions.",
+      "poc": null
+    },
+    {
+      "title": "Sequencer uptime node accepts an invalid zero timestamp",
+      "severity": "medium",
+      "location": "oracle/node-manager/lib/nodes/SequencerUptimeNode.sol:45-53",
+      "description": "The node rejects nonzero sequencer answers but never rejects startedAt == 0. With answer == 0 and startedAt == 0, block.timestamp - startedAt is always larger than any ordinary grace period, so the node immediately returns the parent price. A zero timestamp represents an uninitialized or incomplete status observation, not a valid sequencer restart time.",
+      "impact": "A price graph can be treated as sequencer-safe immediately after an invalid or incomplete uptime-feed response. During or immediately after an L2 outage, stale parent prices can therefore be used for borrowing, health checks, and liquidation decisions, potentially allowing undercollateralized borrowing or incorrect liquidations.",
+      "exploit_steps": [
+        "Register a SEQUENCER_UPTIME node around a parent price node with a positive grace period.",
+        "Have the uptime feed return answer 0 and startedAt 0.",
+        "Process the node before the configured grace period that should have followed a real sequencer restart.",
+        "The check at line 51 evaluates block.timestamp - 0 < gracePeriod as false for a normal grace period, so the stale parent output is returned instead of reverting.",
+        "Use the resulting oracle price in LendingCore borrowing or liquidation operations while the parent price is stale."
+      ],
+      "lens": "temporal_staleness#1, edge_case_boundary#2",
+      "judge_note": "2 pass(es): temporal_staleness#1, edge_case_boundary#2. Condition: The sequencer feed reports the up status with startedAt equal to zero. SequencerUptimeNode accepts startedAt == 0 and regards the sequencer as having been up longer than the grace period. An incomplete uptime observation can therefore release stale parent prices during an L2 outage.",
+      "poc": null
+    },
+    {
+      "title": "Fee-on-transfer assets are booked at the requested amount",
+      "severity": "low",
+      "location": "pool/abstract/Borrowable.sol:575-579; pool/abstract/Borrowable.sol:493-499; pool/CollateralisablePool.sol:110-114",
+      "description": "Incoming token transfers are treated as successful for the full requested amount without measuring the pool's balance delta. Borrowable._transferIn calls the ERC-4626 transfer and then increments _idleLiquidity by assets, while _repay burns the full repayment amount after the transfer. CollateralisablePool similarly mints the full requested collateral amount after safeTransferFrom. SafeERC20 only handles return-value compatibility; it does not ensure that a fee-on-transfer token delivered the requested amount.",
+      "impact": "A fee-on-transfer asset makes pool accounting exceed the assets actually held. Repayments can burn a borrower's full debt while delivering less to the pool, and collateral deposits can mint claims larger than the underlying received. Existing depositors absorb the shortfall, and withdrawals, borrows, seizures, or redemptions can later revert when the pool lacks the accounted balance.",
+      "exploit_steps": [
+        "Deploy or configure a pool with an ERC-20 whose transferFrom charges a fee, which is accepted because the pool only checks the token interface and decimals.",
+        "Deposit or repay an amount such as 100 tokens; the token transfers only 90 to the pool while the contract books 100 in _idleLiquidity or burns 100 debt.",
+        "Repeat the operation or use the inflated accounting to withdraw, borrow, or redeem the full booked amount.",
+        "The pool either pays the missing amount from other depositors' liquidity or reverts once its actual token balance is insufficient."
+      ],
+      "lens": "accounting#1, external_calls#1, external_calls#2",
+      "judge_note": "3 pass(es): accounting#1, external_calls#1, external_calls#2. Condition: The configured underlying token charges a transfer fee or otherwise delivers less than the requested amount. Incoming transfers are accounted for at the requested amount, both for idle liquidity and protected collateral, without measuring the balance delta. This can over-credit shares or collateral and leave later withdrawals, borrows, or redemptions underfunded.",
+      "poc": null
+    },
+    {
+      "title": "Rebasing assets desynchronize pool accounting from the token balance",
+      "severity": "low",
+      "location": "pool/abstract/Borrowable.sol:406-408; pool/abstract/Borrowable.sol:573-587; pool/CollateralisablePool.sol:89-92",
+      "description": "Borrowable.totalAssets is derived from the stored _idleLiquidity and debt rather than the underlying token balance, and _idleLiquidity is changed only when the contract itself accounts for a transfer. CollateralisablePool.totalAssets and totalCollateral are likewise based on nominal collateral-token balances. No rebasing detection or balance reconciliation is performed.",
+      "impact": "A negative rebase leaves the pool owing more assets than it holds, causing later withdrawals, collateral seizures, or borrow transfers to revert and potentially locking users' funds. A positive rebase creates token balance that is not reflected in share or collateral accounting, so the excess is not claimable through normal pool operations and can make reported share prices and caps incorrect.",
+      "exploit_steps": [
+        "Configure a pool with a rebasing ERC-20 and have users deposit collateral or ERC-4626 liquidity.",
+        "Trigger a negative rebase that reduces the pool's token balance without changing _idleLiquidity, debt, or collateral-token balances.",
+        "Attempt to withdraw, redeem, seize collateral, or transfer a borrow amount that the stored accounting permits.",
+        "The pool's token transfer reverts once the actual balance is below the nominal amount, leaving the remaining claims locked or the pool insolvent."
+      ],
+      "lens": "external_calls#1, external_calls#2",
+      "judge_note": "2 pass(es): external_calls#1, external_calls#2. Condition: The configured underlying token rebases without a corresponding pool accounting operation. The pool relies on stored liquidity and nominal collateral-token balances rather than reconciling token balances. A negative rebase can make accounted withdrawals or seizures unpayable, while a positive rebase is omitted from normal accounting.",
+      "poc": null
+    },
+    {
+      "title": "NodeOracle accepts arbitrary asset decimals, enabling severe mispricing or valuation denial of service",
+      "severity": "low",
+      "location": "oracle/NodeOracle.sol:76-81 and oracle/NodeOracle.sol:127-130",
+      "description": "setNodeId accepts any uint8 assetDecimals and only validates that the node can be processed. It does not compare assetDecimals with pool.asset().decimals() or enforce a safe exponent range. OracleConsumer later computes amount * price / 10 ** priceFeed.assetDecimals at oracle-consumer/abstract/OracleConsumer.sol:73-75. A wrong decimal count changes valuation by powers of ten, while a value such as 255 makes the exponentiation revert.",
+      "impact": "A configuration update can make collateral appear vastly more valuable than it is, allowing borrowers to take substantially undercollateralized loans and drain pool liquidity. Conversely, it can make positions appear worthless or make every health, liquidation, and USD-cap check revert.",
+      "exploit_steps": [
+        "Configure a live pool's node with a valid nodeId but pass an assetDecimals value different from the underlying token's actual decimals, such as 6 for an 18-decimal asset.",
+        "Have a FactorLoanEvaluator or TargetHealthLiquidationEngine use this NodeOracle and evaluate a loan.",
+        "The evaluator values the same base-unit amount using the wrong denominator, potentially overstating collateral by 10^12 and allowing an excessive borrow.",
+        "Alternatively, call setNodeId with assetDecimals equal to 255.",
+        "Any valuation path reaches 10 ** 255 in OracleConsumer._oracleValue and reverts, blocking health-dependent operations and liquidation."
+      ],
+      "lens": "external_calls#2, admin_config#1, admin_config#2",
+      "judge_note": "3 pass(es): external_calls#2, admin_config#1, admin_config#2. Condition: A trusted node updater supplies assetDecimals that do not match the pool asset or are unsafe for the exponentiation. NodeOracle trusts the caller-supplied decimals instead of checking the pool asset, so valuation can be scaled by powers of ten or revert for an extreme exponent. Exploitation requires trusted oracle misconfiguration.",
+      "poc": null
+    },
+    {
+      "title": "Unbounded liquidation bonuses can manufacture bad debt",
+      "severity": "low",
+      "location": "liquidation/TargetHealthLiquidationEngine.sol:399-405 and 493-510",
+      "description": "Collateral bonuses are validated only with minBonus <= maxBonus. A uint16 maximum bonus, including 10000 bps or more, is accepted without checking it against the loan evaluator's collateral factor. The entitlement formula allows a liquidator to seize all collateral while repaying collateralValue / (1 + bonus). When all collateral is seized, the target-health and dust checks are skipped even if substantial debt remains.",
+      "impact": "With a sufficiently large valid bonus, a borrower can self-liquidate a nearly solvent position, repay only a fraction of its debt, recover all collateral, and leave the remaining debt as bad debt. If socialiseBadDebt is enabled, the remaining debt is immediately written off against pool depositors.",
+      "exploit_steps": [
+        "Configure FactorLoanEvaluator with a collateral factor of 10000 bps and a borrow factor of 10000 bps.",
+        "Configure TargetHealthLiquidationEngine with maxBonus = 10000 bps for that collateral; the configuration passes _checkBonusRange.",
+        "Create a position with collateral value 99 and debt value 100, making health slightly below 1e18 and therefore liquidatable.",
+        "Have the borrower call liquidate on itself, requesting all collateral and a repayment of 50.",
+        "The engine calculates the required repayment for 99 collateral at a 100% bonus as ceil(99 / 2) = 50, so entitlement passes.",
+        "The remaining loan has debt but no collateral, so _checkTargetHealth and _checkDust do not prevent the liquidation.",
+        "The borrower receives all collateral while 50 debt remains; with bad-debt socialisation enabled, LendingCore writes off that remainder."
+      ],
+      "lens": "admin_config#1, admin_config#2, edge_case_boundary#1, edge_case_boundary#2",
+      "judge_note": "4 pass(es): admin_config#1, admin_config#2, edge_case_boundary#1, edge_case_boundary#2. Condition: A trusted liquidation configurator sets bonuses incompatible with the evaluator, especially a very large maxBonus, and a position becomes liquidatable. Bonus validation only checks minBonus <= maxBonus, allowing values that can pay out all collateral against a fraction of the debt; the no-collateral-left path skips the dust check. This can manufacture bad debt for depositors, but requires privileged misconfiguration.",
+      "poc": null
+    },
+    {
+      "title": "LendingCore can permanently list a pool bound to a different router",
+      "severity": "low",
+      "location": "lending-core/LendingCore.sol:591-599",
+      "description": "_addPool validates only IPool ERC-165 support. It does not check that IPool(pool).lendingCore() equals address(this). Listed pools cannot be removed; they can only be deprecated, and deprecated pools remain in _pools and are still queried by loanOf.",
+      "impact": "An incorrectly listed pool cannot execute routed operations through this LendingCore because BasePool.onlyLendingCore rejects the calls. Since it remains permanently listed, it continues to add external calls to every loan construction and can make health-dependent operations fail or consume excessive gas. If the foreign pool has positions, those positions are also included in this core's loanOf results even though this core cannot operate the pool.",
+      "exploit_steps": [
+        "Deploy or select a valid IPool whose lendingCore() is another LendingCore address, or whose lendingCore is address(0).",
+        "Grant POOL_LISTING_ROLE to an administrator and call addPool(foreignPool).",
+        "Call depositCollateral, withdrawCollateral, borrow, repay, or liquidate through this LendingCore for the listed pool.",
+        "The call reaches the pool, but BasePool.onlyLendingCore reverts with NotLendingCoreCaller because msg.sender is this LendingCore rather than the pool's configured router.",
+        "Deprecating the pool does not remove it from loanOf or restore routed access."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "1 pass(es): admin_config#2. Condition: A trusted pool lister adds an IPool implementation bound to a different LendingCore or otherwise unsuitable for this core. LendingCore does not verify pool.lendingCore() and cannot remove listed pools, so a foreign pool remains in every loan traversal and can add failing calls or excessive gas. The trigger is privileged pool-listing misconfiguration.",
+      "poc": null
+    },
+    {
+      "title": "Future-dated oracle observations bypass staleness protection",
+      "severity": "low",
+      "location": "oracle/node-manager/lib/nodes/AggregatorV3Node.sol:27-40 and oracle/node-manager/lib/nodes/StalenessCircuitBreakerNode.sol:25-38",
+      "description": "AggregatorV3Node.process accepts the aggregator's updatedAt value without checking that it is not in the future. StalenessCircuitBreakerNode then considers an observation fresh whenever block.timestamp - stalenessTolerance <= primaryNode.timestamp. A future timestamp therefore remains fresh regardless of how old the actual answer is. The same future-timestamp assumption exists in YieldTrackingBorrowRate._targetRate(), where Math.saturatingSub(block.timestamp, updatedAt) evaluates to zero for a future updatedAt.",
+      "impact": "A stale or manipulated price can remain accepted by a staleness circuit breaker and be used by FactorLoanEvaluator or TargetHealthLiquidationEngine, allowing borrowing against an outdated inflated price or delaying liquidations. A stale future-dated APR can also bypass the fallback rate and keep borrowing rates based on obsolete data.",
+      "exploit_steps": [
+        "Use or configure an AggregatorV3-compatible feed that returns an outdated answer together with an updatedAt timestamp greater than the current block timestamp.",
+        "Register an AGGREGATOR_V3 node for that feed and place it behind a STALENESS_CIRCUIT_BREAKER node.",
+        "After the real-world observation should be stale, call the configured NodeOracle or a consumer such as FactorLoanEvaluator. The breaker accepts the primary output because its future timestamp satisfies the freshness comparison.",
+        "Use the resulting stale price in a collateral valuation and borrow against the overstated collateral, or configure the same future-dated observation as a YieldTrackingBorrowRate source so the stale fallback is not selected."
+      ],
+      "lens": "temporal_staleness#1, temporal_staleness#2, edge_case_boundary#1",
+      "judge_note": "3 pass(es): temporal_staleness#1, temporal_staleness#2, edge_case_boundary#1. Condition: A configured feed or yield adapter reports a future-dated observation. Future timestamps pass the staleness comparison and are also treated as having zero age by YieldTrackingBorrowRate, allowing stale prices or APRs to remain active. This depends on malformed or manipulated external feed data.",
+      "poc": null
+    },
+    {
+      "title": "Liquidation after-hooks receive stale write-off amounts",
+      "severity": "low",
+      "location": "lending-core/LendingCore.sol:443-462",
+      "description": "During bad-debt socialisation, borsWrittenOff is copied from loanAfter.borrows. The loop assigns LoanPosition memory borWrittenOff = borsWrittenOff[i] and updates borWrittenOff.amount, which modifies only the local copy. The borsWrittenOff array itself retains the original pre-write-off debt amounts, yet that unchanged array is passed to the LC_LIQUIDATE AFTER hook.",
+      "impact": "Liquidation integrations that use the AFTER hook's write-off amounts can record or reward the wrong value. A hook can believe the original debt was written off even when the pool wrote off a different amount, resulting in incorrect external accounting or overpayment of liquidation-related rewards.",
+      "exploit_steps": [
+        "Enable bad-debt socialisation and configure a custom LC_LIQUIDATE AFTER hook that decodes and acts on borsWrittenOff.",
+        "Liquidate a position that retains debt after collateral seizure.",
+        "LendingCore calls pool.writeOffDebt and receives the actual written-off amount, but stores it only in the local borWrittenOff copy.",
+        "The AFTER hook receives borsWrittenOff with the original remaining debt amount instead of the actual write-off amount.",
+        "The hook records or distributes value using the stale amount."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "1 pass(es): edge_case_boundary#1. Condition: An after-liquidation hook or integration consumes the borsWrittenOff payload. The write-off loop updates only a local LoanPosition copy, so the array passed to the after-hook still contains the pre-write-off debt amounts. Integrations using that payload can record or reward incorrect write-off values.",
+      "poc": null
+    }
+  ],
+  "rejected": [],
+  "raw_findings": [
+    {
+      "title": "Zero-scaled partial repayments can seize collateral without reducing debt",
+      "severity": "high",
+      "location": "pool/abstract/Borrowable.sol:480-500; pool/debt/MultiInterestDebtToken.sol:530-550; pool/lib/InterestMath.sol:67-75",
+      "description": "Borrowable._repay transfers the full `repayment` amount before calling the debt token burn. MultiInterestDebtToken converts the repayment to scaled debt using floor rounding through `InterestMath.toScaledRepayment`. When the borrow index is greater than 1e18, a small nonzero repayment can convert to zero scaled debt. DebtToken only rejects an input amount of zero, so `_burnDebt` proceeds with `_burnScaledDebt(..., 0)`: the pool receives the repayment but the borrower's debt is unchanged. LendingCore liquidation relies on the requested repayment amount and does not verify the debt reduction actually applied before seizing collateral.",
+      "impact": "A partial liquidation can transfer collateral to a liquidator while leaving the corresponding debt completely unchanged. With a nonzero liquidation bonus and suitable asset denominations or oracle prices, the liquidator can pay a small amount that burns zero debt and receive more collateral value, repeating the process until the collateral is drained. Even outside liquidation, borrowers can transfer assets to the pool without retiring any debt.",
+      "exploit_steps": [
+        "Configure LendingCore with TargetHealthLiquidationEngine and a borrowable pool whose debt index has accrued above 1e18.",
+        "Create or wait for an undercollateralized loan, and ensure the remaining collateral and debt are above the engine's dust thresholds.",
+        "Choose a nonzero repayment amount small enough that `floor(amount * 1e18 / borrowIndex) == 0`; for example, with a borrow index above 1e18, a repayment of one debt base unit converts to zero scaled debt.",
+        "Approve the borrowable pool for that repayment amount and call LendingCore.liquidate with that amount in `reqBors` and collateral sized within the engine's bonus entitlement.",
+        "LendingCore calls `_repay`, which transfers the repayment to the pool but leaves the debt token balance unchanged, then calls `seizeCollateral` and transfers the collateral to the liquidator.",
+        "Repeat the liquidation while the loan remains liquidatable; the requested debt reduction is only reflected in the engine's projected loan, not in the actual debt token balance."
+      ],
+      "lens": "accounting#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Fee-share claims advance accrual time without refreshing rates or fee configuration",
+      "severity": "medium",
+      "location": "pool/abstract/Borrowable.sol:196-226",
+      "description": "`claimFeeShares` calls `_accrueInterest`, which advances the debt token's accrual timestamp and books pending fee shares, but it never calls `_updateInterestRates`. Consequently, the pool's borrow and retention rates and `_fixedFeeBps`/`_splitFeeBps` remain the values from before the claim even though accrual has advanced to the current block. The next accrual period therefore uses stale rates and stale fee configuration.",
+      "impact": "After the fee registry increases its fees, anyone can repeatedly call `claimFeeShares` whenever interest produces claimable shares. Each call advances `_lastUpdateTs` while retaining the old fee snapshot, allowing interest to continue accruing under the old lower fees until another operation updates the rates. The same mechanism can keep stateful or utilization-sensitive IRMs stale, causing under- or over-accrual.",
+      "exploit_steps": [
+        "Deploy or configure a borrowable pool with outstanding debt and nonzero interest, then let it accrue enough interest to produce fee shares.",
+        "Change the fee registry's pool configuration to a higher fee, or change the pool state so the IRM should return a different rate.",
+        "Before any deposit, borrow, repayment, synchronization, withdrawal, or other operation that calls `_updateInterestRates`, call `claimFeeShares`.",
+        "Observe that `_accrueInterest` advances the debt index and `_lastUpdateTs`, but `_fixedFeeBps`, `_splitFeeBps`, and the IRM's stored rates remain unchanged.",
+        "Repeat `claimFeeShares` in later blocks after new interest accrues; the old fee and rate configuration continues to apply until a different operation finally refreshes it."
+      ],
+      "lens": "accounting#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Fee-on-transfer deposits are credited at the requested amount",
+      "severity": "high",
+      "location": "pool/abstract/Borrowable.sol:573-579; pool/CollateralisablePool.sol:102-115",
+      "description": "The deposit paths account for the requested `assets` rather than the amount actually received. Borrowable._transferIn calls the ERC-4626 transfer routine and then unconditionally executes `_idleLiquidity += assets`. CollateralisablePool._depositCollateral similarly calls `safeTransferFrom(_asset, caller, address(this), assets)` and mints `assets` collateral tokens without measuring the pool's balance delta. No initialization or runtime check rejects fee-on-transfer assets.",
+      "impact": "For an asset that deducts a transfer fee, pool accounting and collateral balances exceed the underlying held by the pool. Once other liquidity is present, a depositor can redeem the full credited amount even though less was received, draining existing depositors; otherwise withdrawals or borrows can become permanently stuck due to insufficient actual balance.",
+      "exploit_steps": [
+        "Configure a borrowable or protected collateralisable pool with an ERC-20 asset whose `transferFrom` charges a fee, such as a 10% transfer tax.",
+        "Deposit 100 asset units. The pool receives only 90, but Borrowable records 100 idle assets and mints shares for 100, or CollateralisablePool mints 100 collateral tokens.",
+        "Provide enough additional liquidity from another depositor so the pool's actual balance can satisfy a 100-unit withdrawal.",
+        "Redeem the credited shares or withdraw 100 collateral units. The pool transfers 100 units despite having credited only 90 from the attacker, consuming other users' liquidity.",
+        "The same accounting mismatch also allows the pool's reported `totalAssets`, `idleLiquidity`, or `totalCollateral` to exceed the actual asset balance."
+      ],
+      "lens": "accounting#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Fee-share claims do not refresh the active Onlend fee configuration",
+      "severity": "medium",
+      "location": "pool/abstract/Borrowable.sol:196-226, claimFeeShares()",
+      "description": "claimFeeShares() calls _accrueInterest(), clears and mints the stored fee shares, and then returns without calling _updateInterestRates(). _accrueInterest() advances the debt token's accrual timestamp, but _fixedFeeBps and _splitFeeBps remain unchanged. Consequently, after the fee registry changes, interest accrued by subsequent claimFeeShares() calls continues to use the old fee configuration until another function explicitly calls _updateInterestRates().",
+      "impact": "A permissionless caller can repeatedly claim fee shares after a fee increase and cause interest to be accrued under the stale lower fee configuration. For example, Onlend's newly configured fee can be skipped for every interval in which the caller invokes claimFeeShares() before a rate synchronization, causing protocol fee loss.",
+      "exploit_steps": [
+        "Configure a pool with a nonzero existing operator or Onlend fee so that claimFeeShares() can succeed whenever interest accrues.",
+        "Let the pool accrue debt interest under the old fee configuration.",
+        "Have the fee administrator increase the Onlend fixed or split fee in OnlendFeeRegistry.",
+        "Before any call to syncInterestRate(), deposit, borrow, repay, withdrawal, or another function that invokes _updateInterestRates(), call claimFeeShares().",
+        "The call advances the debt index and claims the newly accrued shares but uses the old _fixedFeeBps and _splitFeeBps values.",
+        "Repeat claimFeeShares() in later blocks. Each accrual interval continues using the stale configuration because claimFeeShares() never refreshes it."
+      ],
+      "lens": "accounting#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Aggregate debt rounds down relative to the sum of account debts",
+      "severity": "medium",
+      "location": "pool/debt/MultiInterestDebtToken.sol:375-399, balanceOf() and totalSupply()",
+      "description": "Individual account debt is calculated as ceil(scaledBalance * borrowIndex / 1e18) in balanceOf(), while totalSupply() calculates ceil(totalScaledDebt * borrowIndex / 1e18) once for the aggregate bucket. Since ceil(x) is not additive, totalSupply() can be lower than the sum of all account balances. For example, with two accounts each holding scaled debt 1 and a borrow index of 1.5e18, each balanceOf() returns 2 while totalSupply() returns ceil(2 * 1.5) = 3, leaving one unit of debt unaccounted for.",
+      "impact": "Borrowable.totalAssets(), exposure caps, and other pool accounting that rely on totalDebt() understate the debt actually owed by borrowers. The discrepancy can be amplified by creating many small debt positions and causes the pool's share price and depositor claims to understate accrued debt until repayments settle the individual rounded balances, redistributing value between depositors who exit before and after those repayments.",
+      "exploit_steps": [
+        "Create a pool using MultiInterestDebtToken and borrow from it on at least two distinct accounts while the borrow index is 1e18, so each account receives one unit of scaled debt.",
+        "Allow interest to accrue until the assigned IRM's borrow index is 1.5e18 (or any index where the per-account ceiling does not aggregate exactly).",
+        "Query each account's debt: balanceOf(account1) and balanceOf(account2) each return ceil(1 * 1.5) = 2.",
+        "Query totalSupply(): it returns ceil((1 + 1) * 1.5) = 3 instead of the sum of account debts, 4.",
+        "Use the pool while this state persists: totalDebt() and totalAssets() account for only 3 units of debt, and an exiting depositor receives a share price based on that understated total rather than the 4 units recoverable from the borrowers."
+      ],
+      "lens": "accounting#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Fee-share claims advance interest time without refreshing rates",
+      "severity": "medium",
+      "location": "pool/abstract/Borrowable.sol:196-226, claimFeeShares()",
+      "description": "claimFeeShares() calls _accrueInterest(), which advances the debt token's borrow indexes and _lastUpdateTs to the current timestamp, then claims the fee shares. Unlike every other accounting path that accrues interest, it never calls _updateInterestRates(). Consequently, stateful IRMs such as AdaptiveCurveBorrowRate do not receive their required borrowRate update at the claim checkpoint, and changes in the Onlend fee registry are not loaded into _fixedFeeBps/_splitFeeBps.",
+      "impact": "Until another pool operation updates rates, interest accrues using the pre-claim borrow rate and the old fee configuration. A borrower can permissionlessly call claimFeeShares at a strategic time to postpone an adaptive rate increase and underpay interest for the interval after the claim; conversely, rates can remain unnecessarily high when the adaptive model should reduce them. Fee configuration changes are also applied later than intended.",
+      "exploit_steps": [
+        "Configure a borrowable pool with a stateful AdaptiveCurveBorrowRate and nonzero accrued fee shares, and create outstanding debt.",
+        "Wait until the adaptive model would change its target rate or until the fee registry changes the pool's fee configuration.",
+        "Call the permissionless claimFeeShares() function. It accrues interest and advances the debt token timestamp, but does not invoke _updateInterestRates().",
+        "Before any other rate-synchronizing pool operation, wait for additional time and perform a borrow, repayment, or other accounting operation.",
+        "The debt token accrues the elapsed interval using the stale pre-claim rate and the pool continues using the old fee configuration, rather than applying the rate and fee checkpoint at the time of the claim."
+      ],
+      "lens": "lifecycle#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Small repayments can transfer funds without reducing debt",
+      "severity": "medium",
+      "location": "pool/abstract/Borrowable.sol:480-500; pool/debt/MultiInterestDebtToken.sol:530-560; pool/lib/InterestMath.sol:67-75",
+      "description": "Borrowable._repay transfers the requested repayment to the pool before MultiInterestDebtToken converts the underlying amount into scaled debt. The conversion uses floor rounding: toScaledRepayment(amount, borrowIndex) = floor(amount * 1e18 / borrowIndex). When the borrow index is above 1e18, a nonzero underlying repayment can convert to zero scaled debt. _burnDebt does not reject a zero scaledAmount and therefore burns zero debt while the pool has already received the repayment.",
+      "impact": "A borrower or third-party repayer can lose underlying funds without any reduction in the debtor's balance. For example, with a borrow index of 2e18 and a scaled debt of 1, the debtor's reported debt is 2 units; repaying 1 unit transfers that unit to the pool but computes a scaled repayment of zero, leaving the debt unchanged.",
+      "exploit_steps": [
+        "Create a borrow position and allow positive interest to increase the assigned IRM's borrow index above 1e18; for example, to 2e18.",
+        "Ensure the account has a scaled debt of 1, so its current reported debt is 2 underlying units.",
+        "Call LendingCore.repay for 1 underlying unit on behalf of the account.",
+        "Borrowable._repay transfers 1 unit from the caller and then MultiInterestDebtToken._burnDebt computes floor(1e18 / 2e18) = 0.",
+        "The account's debt remains 2 units even though the pool has received the 1-unit repayment."
+      ],
+      "lens": "lifecycle#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Fee-share claims advance interest accrual without refreshing rates",
+      "severity": "medium",
+      "location": "pool/abstract/Borrowable.sol:196-226",
+      "description": "claimFeeShares calls _accrueInterest, which advances the debt token's interest checkpoint and changes the current total debt, but it never calls _updateInterestRates. All other state-changing paths that accrue interest refresh the borrow and retention rates afterward. Consequently, utilization-dependent IRMs and the Onlend fee configuration remain at their pre-claim values after the claim has advanced the accounting checkpoint.",
+      "impact": "Borrow interest and fee configuration can remain stale across repeated fee claims. With a utilization-dependent IRM, the next accrual period uses a rate computed from an obsolete utilization state. If the fee registry has changed, future interest also continues using the old fee configuration until another operation explicitly synchronizes rates. A permissionless caller can repeatedly claim available fee shares to keep the rates stale while claims remain nonzero.",
+      "exploit_steps": [
+        "Configure a borrowable pool with a utilization-dependent IRM, outstanding debt, and nonzero fees that produce claimable fee shares.",
+        "Allow time to pass so interest accrues and fee shares become available.",
+        "Call claimFeeShares. The function accrues interest and advances the debt token checkpoint, then mints the stored fee shares, but omits _updateInterestRates.",
+        "Change utilization through the debt's accrued interest or change the registry fee configuration.",
+        "Call claimFeeShares again after another interval, before any deposit, borrow, repay, withdrawal, or syncInterestRate call.",
+        "The new interval accrues using the stale borrow/retention rates and stale Onlend fee configuration because the claim path never refreshed them."
+      ],
+      "lens": "lifecycle#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Replacing the NodeManager invalidates existing pool oracle mappings",
+      "severity": "medium",
+      "location": "oracle/NodeOracle.sol:69-81 and 133-140",
+      "description": "setNodeManager replaces _nodeManager after validating only that the new address supports INodeManager. It does not re-process or otherwise validate any existing _poolNodes mappings against the new manager. Those mappings contain node IDs registered in the old manager, while node registration is stored in each manager's own storage.",
+      "impact": "A valid manager replacement can make every existing pool price lookup revert with NodeNotRegistered, blocking health evaluation and therefore borrowing, collateral withdrawal, and liquidation for affected loans. If the new manager happens to contain a node with a reused ID, the oracle can instead silently switch the price source to the new manager's definition.",
+      "exploit_steps": [
+        "Use NodeManager A and configure NodeOracle pool P with node ID N through setNodeId.",
+        "Have the NODE_UPDATER_ROLE holder call setNodeManager with a different valid NodeManager B that has not registered N.",
+        "Call NodeOracle.getPrice(P). The function invokes NodeManager B.process(N), which reverts because N is not registered in B.",
+        "Use the oracle through FactorLoanEvaluator or TargetHealthLiquidationEngine; loan health checks and operations that depend on them now revert until every pool mapping is reconfigured or the original manager is restored."
+      ],
+      "lens": "lifecycle#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Partial liquidation can transfer an entire pool share for a one-unit underlying seizure",
+      "severity": "high",
+      "location": "pool/CollateralisableBorrowablePool.sol:238-248 (_seizeCollateral)",
+      "description": "Borrowable collateral is represented by whole pool shares, but liquidation requests are denominated in underlying units. `_seizeCollateral` calculates `shares = previewWithdraw(assets)`, burns that many collateral-token units, transfers the entire number of pool shares, and returns the requested `assets` unchanged. When one share is worth more than one underlying base unit, `previewWithdraw(1)` rounds up to one share even though that share may represent hundreds or thousands of underlying units. The liquidation engine prices the seizure as only one underlying unit, so its entitlement and post-liquidation health checks do not account for the extra share value actually transferred.",
+      "impact": "A liquidator can receive substantially more collateral value than the liquidation engine approved. The engine may believe collateral remains after a partial seizure while the pool has actually transferred the only whole share, leaving the violator undercollateralized or creating bad debt. If bad-debt socialisation is enabled, the unbacked remaining debt is written off against pool depositors. Even without socialisation, the violator loses excess collateral and the pool retains unrecovered debt.",
+      "exploit_steps": [
+        "Use a CollateralisableBorrowablePool whose share price has risen above one underlying base unit per share, for example through accrued interest.",
+        "Ensure a borrower has one escrowed pool share as collateral, so `collateralOf` reports a large underlying amount such as 1,000 units, and give the borrower slightly more than that amount of debt so the loan is liquidatable.",
+        "Call the target-health liquidation engine with a collateral request of 1 underlying unit and a borrow repayment request of 1 underlying unit. Configure the amounts so the entitlement, target-health, and dust checks pass; those checks operate on the modeled 1-unit seizure.",
+        "During LendingCore liquidation, `_seizeCollateral` calls `previewWithdraw(1)`, which rounds up to 1 share, burns the violator's one collateral token, and transfers the entire share to the liquidator.",
+        "The liquidator receives the share worth approximately 1,000 units while paying for and receiving credit for only 1 unit. The modeled loan still appears to retain 999 collateral units, although the actual share position is empty."
+      ],
+      "lens": "math_precision#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Small repayments can transfer assets without reducing debt",
+      "severity": "medium",
+      "location": "pool/lib/InterestMath.sol:67-75 and pool/abstract/Borrowable.sol:493-498",
+      "description": "`InterestMath.toScaledRepayment` rounds down the scaled amount cleared: `amount.mulDiv(1e18, borrowIndex, Floor)`. Borrowable transfers the resulting `repayment` from the caller before invoking the debt-token burn, but it does not check that the scaled repayment is nonzero. Once the borrow index exceeds 1e18, a positive repayment smaller than `borrowIndex / 1e18` can map to zero scaled debt. For example, at a borrow index of `2e18`, repaying 1 underlying base unit produces `floor(1e18 / 2e18) == 0`; the pool receives the unit but `_burnScaledDebt` burns zero debt.",
+      "impact": "Users can lose underlying while their debt remains unchanged. In liquidation, LendingCore and the liquidation engine treat the transferred amount as debt repayment even though the debt token may not decrease, allowing collateral to be seized for a payment that did not actually reduce the violator's debt. Repeated dust liquidations can worsen the violator's collateral position and leave bad debt, especially when a liquidation bonus is configured.",
+      "exploit_steps": [
+        "Allow a borrower's assigned IRM borrow index to grow above 1e18; for example, reach `2e18` through accrued interest.",
+        "Have the borrower or a liquidator call LendingCore repayment for a positive amount below `borrowIndex / 1e18`, such as 1 base unit at a `2e18` index.",
+        "Borrowable computes `repayment = min(amount, debt)`, transfers that amount from the caller into the pool, and calls the debt token's burn with the same amount.",
+        "The debt token computes `toScaledRepayment`, which rounds the amount to zero, so the account's scaled debt and actual debt remain unchanged despite the asset transfer.",
+        "For liquidation, request a small collateral seizure and the same small repayment. The liquidation engine validates against the requested repayment, while the pool transfers the repayment without reducing debt and still executes the collateral seizure."
+      ],
+      "lens": "math_precision#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Fee claims advance the interest timestamp without refreshing borrow rates",
+      "severity": "medium",
+      "location": "pool/abstract/Borrowable.sol:196-225 (claimFeeShares)",
+      "description": "`claimFeeShares` calls `_accrueInterest()`, which advances the debt token's accrual timestamp and books interest, but the function never calls `_updateInterestRates()`. Consequently, the borrow and retention rates remain calculated for the state before the claim even though total debt has increased and the debt token's time cursor has moved to the current block. The next accrual period therefore uses stale rates. This is particularly impactful for utilization-dependent or stateful IRMs, including adaptive curves, whose stateful `borrowRate` update is only invoked by `updateBorrowRates`.",
+      "impact": "A permissionless caller can repeatedly claim fee shares and cause debt accrual to be checkpointed without recomputing rates. If utilization has risen and the current rate should increase, borrowers continue accruing at the old lower rate until another caller explicitly synchronizes rates, causing undercharged interest and stale adaptive-curve state. Fee-registry changes are also not picked up by the claim operation.",
+      "exploit_steps": [
+        "Configure a borrowable pool with a utilization-responsive or stateful IRM and a nonzero operator or Onlend fee so fee shares accrue.",
+        "Create sufficient outstanding debt that each elapsed block produces at least one fee share.",
+        "After each block, call `claimFeeShares()` instead of `syncInterestRate()`. The call accrues interest and sets the debt token's `_lastUpdateTs` to the current timestamp.",
+        "Observe that `claimFeeShares` mints the stored fee shares but never calls `_debtToken.updateBorrowRates`, so the IRM's stored borrow and retention rates remain unchanged despite the updated debt/utilization state.",
+        "Continue borrowing or allowing utilization to rise while repeatedly claiming. Interest accrues under the stale prior rate until a separate synchronization call occurs."
+      ],
+      "lens": "math_precision#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Zero-valued oracle prices make all debt appear risk-free",
+      "severity": "high",
+      "location": "oracle/node-manager/lib/nodes/AggregatorV3Node.sol:30-40; loan/FactorLoanEvaluator.sol:249-259",
+      "description": "AggregatorV3Node accepts an oracle answer of zero and returns a zero price instead of reverting. FactorLoanEvaluator values each borrow using that price and treats effectiveBorrow == 0 as type(uint256).max health. Consequently, any positive debt in a pool whose oracle currently returns zero is treated as having maximum health, regardless of collateral.",
+      "impact": "While the configured borrow-asset feed returns zero, borrowers can borrow against no collateral or borrow beyond the intended collateral limit. They can drain the pool's available liquidity, and if the price later recovers the resulting debt can become undercollateralized bad debt.",
+      "exploit_steps": [
+        "Configure a FactorLoanEvaluator and NodeOracle for a borrowable pool whose AggregatorV3 node can return a zero answer.",
+        "Wait for, or otherwise cause, the feed's latestRoundData() to return answer == 0 while the pool still has idle liquidity.",
+        "Call LendingCore.borrow for the pool with no collateral, or borrow an amount exceeding the collateral-backed limit.",
+        "LendingCore calls FactorLoanEvaluator.getLoanHealth; the borrow's oracle value is zero, effectiveBorrow is zero, and health is returned as type(uint256).max.",
+        "Repeat borrowing until the pool's accounted idle liquidity is exhausted."
+      ],
+      "lens": "math_precision#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Repayments below one scaled debt unit transfer funds without reducing debt",
+      "severity": "medium",
+      "location": "pool/debt/MultiInterestDebtToken.sol:530-550; pool/lib/InterestMath.sol:67-75; pool/abstract/Borrowable.sol:480-500",
+      "description": "Borrowable._repay transfers the requested repayment before MultiInterestDebtToken converts it to scaled debt. InterestMath.toScaledRepayment rounds down. If the repayment is smaller than one scaled debt unit at the current borrow index, scaledAmount becomes zero; _burnScaledDebt then burns zero while the pool has already received the repayment. The function still returns the full transferred amount as repayment.",
+      "impact": "A borrower or liquidator can permanently lose underlying while their debt remains unchanged. Repeated small repayments can transfer arbitrary amounts into the pool without retiring any debt, and liquidation accounting can report repayment that did not reduce the debt position.",
+      "exploit_steps": [
+        "Create a debt position and allow its IRM borrow index to rise above 1e18; for example, a scaled debt of 1,000,000 units with a borrow index of 2e18 corresponds to 2,000,000 units of current debt.",
+        "Call LendingCore.repay(pool, 1, account) or any amount smaller than borrowIndex / 1e18 for that scaled position.",
+        "Borrowable._repay computes repayment as the requested amount and transfers it from the caller into the pool.",
+        "MultiInterestDebtToken._burnDebt computes floor(amount * 1e18 / borrowIndex), which is zero for the selected amount.",
+        "The zero scaled amount leaves the account's scaled and actual debt unchanged, while the caller has irreversibly paid the underlying."
+      ],
+      "lens": "math_precision#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Fee-on-transfer assets are booked at the requested amount",
+      "severity": "medium",
+      "location": "pool/abstract/Borrowable.sol:575-579; pool/CollateralisablePool.sol:110-114",
+      "description": "The pool calls ERC4626's transfer-in logic and then increases _idleLiquidity by the requested assets amount, without measuring the actual balance increase. CollateralisablePool similarly mints collateral for the requested amount after SafeERC20.safeTransferFrom, even if the token delivered less. The code accepts arbitrary IERC20Metadata assets and does not reject fee-on-transfer behavior.",
+      "impact": "The pool's idle liquidity, total assets, share price, and collateral balances can exceed the underlying actually held. A depositor using a token that charges a transfer fee can receive claims based on the full requested amount, leaving the shortfall to existing depositors or causing later withdrawals and borrows to revert. The same accounting error affects repayments and collateral deposits.",
+      "exploit_steps": [
+        "Deploy or configure a pool with a fee-on-transfer asset that delivers less than the requested amount while returning success from transferFrom.",
+        "Ensure the pool has existing liquidity or existing collateral belonging to other users.",
+        "Call deposit, depositCollateral, or repay with amount X.",
+        "Observe that the token balance increases by less than X while _idleLiquidity, shares, collateral tokens, or debt accounting are updated using X.",
+        "Redeem or withdraw against the resulting claim, or allow an existing depositor to withdraw; the pool attempts to honor claims that are larger than the actual balance, producing loss for other users or a withdrawal failure."
+      ],
+      "lens": "external_calls#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Rebasing assets can make recorded liquidity and collateral unwithdrawable",
+      "severity": "medium",
+      "location": "pool/abstract/Borrowable.sol:60-61, 261-264, 575-587; pool/CollateralisablePool.sol:89-92, 134-135",
+      "description": "Borrowable stores _idleLiquidity as an accounting variable and does not reconcile it with the asset balance. A rebase can change the pool's token balance without changing _idleLiquidity or collateral-token balances. Borrowing and withdrawals use the recorded amount and then perform a token transfer, while protected pools report collateral from the collateral token supply rather than the actual underlying balance.",
+      "impact": "A negative rebase can leave the pool reporting liquidity and collateral that it no longer owns. Subsequent borrows, collateral withdrawals, liquidations, or redemptions can revert due to insufficient token balance, permanently or temporarily locking user funds and blocking liquidation. Positive rebases are also excluded from share and collateral accounting.",
+      "exploit_steps": [
+        "Configure a Borrowable or CollateralisablePool with a rebasing asset.",
+        "Have users deposit assets so that _idleLiquidity or protected collateral balances are nonzero.",
+        "Trigger or wait for a negative token rebase that reduces the pool's actual token balance without changing the pool's accounting variables.",
+        "Call withdraw, redeem, borrow, withdrawCollateral, or seizeCollateral for an amount allowed by the recorded state.",
+        "The pool's accounting permits the operation, but the underlying transfer reverts or cannot be fully settled because the actual token balance is lower."
+      ],
+      "lens": "external_calls#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Claiming fee shares accrues interest without refreshing rates",
+      "severity": "medium",
+      "location": "pool/abstract/Borrowable.sol:196-225",
+      "description": "claimFeeShares calls _accrueInterest and then clears and mints the accrued fee shares, but it never calls _updateInterestRates. _accrueInterest increases outstanding debt and updates the debt token's timestamp, while the stored IRM borrow and retention rates remain based on the pre-accrual pool state. The function even contains an explicit missing _updateInterestRates marker at line 225.",
+      "impact": "Utilization-dependent IRMs and external stateful IRMs continue charging the old rate after debt has accrued and after fee-registry changes that should apply at the current update. A permissionless caller can repeatedly claim fee shares between blocks, causing interest to accrue while preventing the normal post-operation rate refresh and potentially undercharging borrowers or misapplying retention and fee rates until another account calls syncInterestRate or performs another pool operation.",
+      "exploit_steps": [
+        "Configure a pool with a nonzero fee configuration and an IRM whose borrow or retention rate depends on utilization or external state.",
+        "Create outstanding debt and wait for interest to accrue.",
+        "Call claimFeeShares, which is permissionless.",
+        "The function accrues interest and mints fee shares but leaves the debt token's stored borrow and retention rates unchanged.",
+        "Repeat the call after subsequent accrual periods, or have an automated caller perform it whenever fee shares are available, so the pool continues accruing under stale rates until a separate rate synchronization occurs."
+      ],
+      "lens": "external_calls#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Fee-on-transfer assets are booked at the requested amount",
+      "severity": "high",
+      "location": "pool/abstract/Borrowable.sol:575-579; pool/abstract/Borrowable.sol:493-499; pool/CollateralisablePool.sol:110-114",
+      "description": "Incoming token transfers are treated as successful for the full requested amount without measuring the pool's balance delta. Borrowable._transferIn calls the ERC-4626 transfer and then increments _idleLiquidity by assets, while _repay burns the full repayment amount after the transfer. CollateralisablePool similarly mints the full requested collateral amount after safeTransferFrom. SafeERC20 only handles return-value compatibility; it does not ensure that a fee-on-transfer token delivered the requested amount.",
+      "impact": "A fee-on-transfer asset makes pool accounting exceed the assets actually held. Repayments can burn a borrower's full debt while delivering less to the pool, and collateral deposits can mint claims larger than the underlying received. Existing depositors absorb the shortfall, and withdrawals, borrows, seizures, or redemptions can later revert when the pool lacks the accounted balance.",
+      "exploit_steps": [
+        "Deploy or configure a pool with an ERC-20 whose transferFrom charges a fee, which is accepted because the pool only checks the token interface and decimals.",
+        "Deposit or repay an amount such as 100 tokens; the token transfers only 90 to the pool while the contract books 100 in _idleLiquidity or burns 100 debt.",
+        "Repeat the operation or use the inflated accounting to withdraw, borrow, or redeem the full booked amount.",
+        "The pool either pays the missing amount from other depositors' liquidity or reverts once its actual token balance is insufficient."
+      ],
+      "lens": "external_calls#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Rebasing assets desynchronize pool accounting from the token balance",
+      "severity": "medium",
+      "location": "pool/abstract/Borrowable.sol:406-408; pool/abstract/Borrowable.sol:573-587; pool/CollateralisablePool.sol:89-92",
+      "description": "Borrowable.totalAssets is derived from the stored _idleLiquidity and debt rather than the underlying token balance, and _idleLiquidity is changed only when the contract itself accounts for a transfer. CollateralisablePool.totalAssets and totalCollateral are likewise based on nominal collateral-token balances. No rebasing detection or balance reconciliation is performed.",
+      "impact": "A negative rebase leaves the pool owing more assets than it holds, causing later withdrawals, collateral seizures, or borrow transfers to revert and potentially locking users' funds. A positive rebase creates token balance that is not reflected in share or collateral accounting, so the excess is not claimable through normal pool operations and can make reported share prices and caps incorrect.",
+      "exploit_steps": [
+        "Configure a pool with a rebasing ERC-20 and have users deposit collateral or ERC-4626 liquidity.",
+        "Trigger a negative rebase that reduces the pool's token balance without changing _idleLiquidity, debt, or collateral-token balances.",
+        "Attempt to withdraw, redeem, seize collateral, or transfer a borrow amount that the stored accounting permits.",
+        "The pool's token transfer reverts once the actual balance is below the nominal amount, leaving the remaining claims locked or the pool insolvent."
+      ],
+      "lens": "external_calls#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "NodeOracle accepts arbitrary asset decimals and can grossly misvalue collateral",
+      "severity": "medium",
+      "location": "oracle/NodeOracle.sol:76-81; oracle/NodeOracle.sol:127-130; oracle-consumer/abstract/OracleConsumer.sol:73-75",
+      "description": "setNodeId stores the caller-supplied assetDecimals after validating only that the node can be processed. It never reads pool.asset().decimals() or otherwise verifies that the configured value matches the underlying asset. OracleConsumer then trusts this value as the denominator in amount * price / 10**assetDecimals.",
+      "impact": "A wrong decimals configuration scales a pool's collateral or debt value by powers of ten. When the evaluator uses the same oracle, an overvalued collateral pool can make severely undercollateralized loans appear healthy, allowing borrowers to drain liquidity and leave bad debt for depositors.",
+      "exploit_steps": [
+        "Configure a NodeOracle for an 18-decimal collateral pool with assetDecimals set to 0 while the node reports a price of 1e18; the setter accepts this value.",
+        "Configure the lending evaluator to use this NodeOracle and list the collateral pool together with a normally priced borrow pool.",
+        "Deposit 1 underlying token as collateral. The evaluator values it as approximately 1e36 instead of 1e18.",
+        "Borrow a large amount from the borrow pool that is worth far more than the real collateral. The health check uses the inflated collateral value and allows the borrow.",
+        "Default on the debt; liquidation can recover only the real collateral value, leaving the borrow pool with bad debt."
+      ],
+      "lens": "external_calls#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Liquidation bonus configuration can create guaranteed bad debt",
+      "severity": "high",
+      "location": "liquidation/TargetHealthLiquidationEngine.sol:updatePoolBonuses and _checkBonusRange",
+      "description": "Collateral bonus updates only enforce minBonus <= maxBonus. They do not enforce any upper bound or compatibility with the collateral factors used by the loan evaluator. A maxBonus of 10,000 (100%) or 65,535 (655.35%) is accepted and is applied immediately to live loans. The entitlement check allows a liquidator to seize collateral worth (1 + bonus) times the repayment, while a partial liquidation that leaves no collateral skips the dust check.",
+      "impact": "A borrower can self-liquidate a newly liquidatable position, repay substantially less than the outstanding debt, recover all collateral, and leave the remaining debt as bad debt. If bad-debt socialisation is enabled, the remaining debt is immediately written off against pool depositors; otherwise the pool retains uncollateralised debt.",
+      "exploit_steps": [
+        "Configure a FactorLoanEvaluator with a collateral factor of 10,000 for pool P and configure TargetHealthLiquidationEngine for P with minBonus=maxBonus=10,000.",
+        "Create a loan with 100 units of P collateral and approximately 99.9 units of debt, then let it become liquidatable with health just below 1e18.",
+        "As the liquidator, request all 100 collateral units and request repayment of only 50 debt units.",
+        "The engine computes required repayment as 100 / (1 + 100%) = 50, accepts the liquidation, and LendingCore transfers all collateral after repaying only 50.",
+        "The borrower/liquidator retains the borrowed value while the loan has approximately 49.9 units of remaining debt and no collateral; with bad-debt socialisation enabled, LendingCore writes that debt off."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Replacing NodeOracle's node manager can orphan every live pool mapping",
+      "severity": "medium",
+      "location": "oracle/NodeOracle.sol:setNodeManager and _setNodeManager",
+      "description": "setNodeManager validates only ERC-165 support for INodeManager. It does not verify that the replacement manager contains or can process any node IDs already stored in _poolNodes. getPrice continues sending those old IDs to the new manager.",
+      "impact": "Switching to a valid but differently populated node manager makes price reads revert with NodeNotRegistered for existing pools. Loan health checks, liquidations, withdrawals, and borrows that depend on those prices revert, potentially locking live collateral and preventing liquidations until the original manager or an equivalent registry is restored.",
+      "exploit_steps": [
+        "Configure NodeOracle with manager A and assign a valid node ID from A to a live pool P.",
+        "Deploy or select manager B that supports INodeManager but does not contain P's node ID.",
+        "Call setNodeManager(B) using NODE_UPDATER_ROLE.",
+        "Call a LendingCore operation such as withdrawCollateral, borrow, or liquidate for a position involving P.",
+        "NodeOracle.getPrice calls B.process(oldNodeId), which reverts because the mapping was not migrated or revalidated."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "NodeOracle accepts arbitrary asset decimals and can misprice or brick pools",
+      "severity": "high",
+      "location": "oracle/NodeOracle.sol:setNodeId and _setNodeId",
+      "description": "_setNodeId stores the caller-supplied assetDecimals after validating only that the node can be processed. It never checks the value against IPool(pool).asset().decimals() and does not bound it to a value safe for OracleConsumer's 10 ** assetDecimals conversion.",
+      "impact": "A wrong decimal value changes every collateral and debt valuation by a power-of-ten factor, allowing borrowing against severely overvalued collateral or causing wrongful liquidations. A value such as 255 causes OracleConsumer._oracleValue to revert during exponentiation, disabling health checks and locking risk-sensitive operations for the pool.",
+      "exploit_steps": [
+        "Use a live pool whose underlying asset has 18 decimals and configure a valid node for it.",
+        "Call setNodeId(pool, nodeId, 6) with NODE_UPDATER_ROLE.",
+        "A FactorLoanEvaluator valuation now divides by 10^6 instead of 10^18, overvaluing 18-decimal amounts by 10^12; a borrower can then pass health checks while borrowing substantially more than the collateral supports.",
+        "Alternatively, call setNodeId(pool, nodeId, 255).",
+        "Any subsequent health or liquidation check that calls _oracleValue attempts 10 ** 255 and reverts, preventing withdrawals, borrows, and liquidations involving the pool."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Live evaluator replacement can bypass collateral checks or freeze positions",
+      "severity": "high",
+      "location": "lending-core/LendingCore.sol:setLoanEvaluator",
+      "description": "setLoanEvaluator checks only ERC-165 support for ILoanEvaluator and performs no compatibility or migration check against existing pools and positions. Legitimate evaluators with radically different semantics are accepted, including NoCollateralLoanEvaluator, which always reports maximum health, and a FactorLoanEvaluator that lacks factor entries for already-listed pools.",
+      "impact": "Replacing a collateral evaluator with NoCollateralLoanEvaluator lets existing borrowers withdraw all collateral and borrow more without any health restriction, leaving pool lenders with uncollateralised debt. Replacing it with an incompletely configured FactorLoanEvaluator makes health checks revert, freezing withdrawals, new borrows, and liquidations for affected positions.",
+      "exploit_steps": [
+        "Create a LendingCore with a live collateralisable pool and an account holding collateral-backed debt.",
+        "Deploy a NoCollateralLoanEvaluator clone and call setLoanEvaluator(noCollateralEvaluator) using LOAN_UPDATER_ROLE.",
+        "The borrower calls withdrawCollateral for all of its collateral; _requireLoanHealthy calls the new evaluator, which returns true unconditionally.",
+        "The borrower can also call borrow without collateral, because the post-borrow health check still returns true.",
+        "Alternatively, set the evaluator to a valid FactorLoanEvaluator with no factor entry for an existing pool; subsequent health checks revert with PoolUnknown and prevent risk-sensitive operations."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Fee configuration changes are ignored indefinitely through fee-share claims",
+      "severity": "medium",
+      "location": "pool/abstract/Borrowable.sol:claimFeeShares",
+      "description": "claimFeeShares calls _accrueInterest and mints the stored fee shares, but it does not call _updateInterestRates or _updateOnlendFeeConfig. Consequently, _fixedFeeBps and _splitFeeBps remain the old values after the claim. Subsequent claims accrue interest using those old fees as well, so a registry update is not picked up while claims are the only pool operations.",
+      "impact": "After the fee administrator changes the registry configuration, interest accruing through repeated permissionless claimFeeShares calls can continue allocating fees under the stale configuration. Onlend can be underpaid, or depositors/operator fees can be overcharged, until another operation explicitly updates rates.",
+      "exploit_steps": [
+        "Let a borrowable pool accrue debt while its stored Onlend fee configuration is (for example) zero.",
+        "Change the pool's configuration in OnlendFeeRegistry to a nonzero fixed or split fee.",
+        "Call claimFeeShares after interest has accrued. The pool accrues and distributes that interest using the old fee values, then leaves the old values stored.",
+        "Wait for more interest and call claimFeeShares again. It again uses the stale configuration because the function still does not refresh rates.",
+        "Repeat this claim path to defer application of the new fee configuration indefinitely; only a separate syncInterestRate or another operation that calls _updateInterestRates applies it."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Stateful IRMs can be added with an unusable borrow-rate caller",
+      "severity": "medium",
+      "location": "pool/irm/ComposedIRM.sol:initialize and pool/debt/MultiInterestDebtToken.sol:_addIrm",
+      "description": "ComposedIRM.initialize accepts any borrowRateCaller, including address(0) or an address unrelated to the MultiInterestDebtToken that will call it. MultiInterestDebtToken._addIrm validates only IIRM ERC-165 support and does not verify that borrowRate() can be called by this debt token. ComposedIRM's borrowRate is protected by onlyBorrowRateCaller, so a mismatched caller makes every rate update revert.",
+      "impact": "Adding such an IRM to a live debt token can make all pool operations that refresh rates revert, including deposits, repayments, withdrawals, borrowing, and liquidations. The failure occurs even when the bad IRM has no debt because _updateBorrowRates iterates over every supported IRM.",
+      "exploit_steps": [
+        "Deploy a ComposedIRM clone with valid module parameters but borrowRateCaller set to address(0), or to an address other than the MultiInterestDebtToken.",
+        "Call MultiInterestDebtToken.addIrm(badIrm, priority) using IRM_UPDATER_ROLE; the interface check succeeds.",
+        "Trigger any Borrowable pool operation that calls _updateInterestRates.",
+        "MultiInterestDebtToken._updateIrmBorrowRate calls badIrm.borrowRate, but ComposedIRM's onlyBorrowRateCaller check rejects the debt token.",
+        "The pool operation reverts until the invalid IRM is removed or otherwise replaced."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Zero borrow-rate caller can brick an IRM and pool rate updates",
+      "severity": "medium",
+      "location": "pool/irm/ComposedIRM.sol:151-170 and pool/irm/modules/borrow-rate/AdaptiveCurveBorrowRate.sol:103-105",
+      "description": "Neither ComposedIRM.initialize nor AdaptiveCurveBorrowRate.initialize rejects address(0) for the borrow-rate caller. ComposedIRM._borrowRate and AdaptiveCurveBorrowRate.borrowRate require msg.sender to equal their stored caller. A MultiInterestDebtToken invokes the IRM through _updateIrmBorrowRate, so a zero caller makes every borrow-rate update revert. The caller is immutable in both contracts and has no recovery setter.",
+      "impact": "A pool using the affected IRM cannot recompute rates. Pool operations that accrue interest and then call updateBorrowRates, including deposits, withdrawals, repayments, and borrowing, can become unavailable until governance replaces the IRM or changes the ComposedIRM module configuration.",
+      "exploit_steps": [
+        "Deploy or initialize ComposedIRM with a valid borrow-rate configuration and borrowRateCaller set to address(0), then add it to a MultiInterestDebtToken.",
+        "Alternatively, initialize AdaptiveCurveBorrowRate with borrowRateCaller set to address(0) and configure it as ComposedIRM's external borrow-rate module.",
+        "Wait for or trigger any pool operation that calls MultiInterestDebtToken.updateBorrowRates.",
+        "The debt token calls ComposedIRM.borrowRate, or ComposedIRM calls AdaptiveCurveBorrowRate.borrowRate, and the call reverts because msg.sender is not address(0)."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "NodeOracle accepts arbitrary asset decimals, enabling severe mispricing or valuation denial of service",
+      "severity": "high",
+      "location": "oracle/NodeOracle.sol:76-81 and oracle/NodeOracle.sol:127-130",
+      "description": "setNodeId accepts any uint8 assetDecimals and only validates that the node can be processed. It does not compare assetDecimals with pool.asset().decimals() or enforce a safe exponent range. OracleConsumer later computes amount * price / 10 ** priceFeed.assetDecimals at oracle-consumer/abstract/OracleConsumer.sol:73-75. A wrong decimal count changes valuation by powers of ten, while a value such as 255 makes the exponentiation revert.",
+      "impact": "A configuration update can make collateral appear vastly more valuable than it is, allowing borrowers to take substantially undercollateralized loans and drain pool liquidity. Conversely, it can make positions appear worthless or make every health, liquidation, and USD-cap check revert.",
+      "exploit_steps": [
+        "Configure a live pool's node with a valid nodeId but pass an assetDecimals value different from the underlying token's actual decimals, such as 6 for an 18-decimal asset.",
+        "Have a FactorLoanEvaluator or TargetHealthLiquidationEngine use this NodeOracle and evaluate a loan.",
+        "The evaluator values the same base-unit amount using the wrong denominator, potentially overstating collateral by 10^12 and allowing an excessive borrow.",
+        "Alternatively, call setNodeId with assetDecimals equal to 255.",
+        "Any valuation path reaches 10 ** 255 in OracleConsumer._oracleValue and reverts, blocking health-dependent operations and liquidation."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Changing the NodeOracle manager can orphan every existing pool node",
+      "severity": "medium",
+      "location": "oracle/NodeOracle.sol:70-72 and oracle/NodeOracle.sol:133-140",
+      "description": "setNodeManager validates only that the new address supports INodeManager. It does not verify that the new manager contains or can process the nodeIds already stored in _poolNodes, and there is no atomic migration or removal path. getPrice always processes an existing nodeId through the current manager.",
+      "impact": "Replacing the manager with a valid manager that lacks the existing node definitions causes all affected getPrice calls to revert with NodeNotRegistered. Live loan health checks, liquidations, borrowing, withdrawals, and USD cap checks can consequently be denied. The failure is permanent unless the old manager remains available or every node is recreated and remapped.",
+      "exploit_steps": [
+        "Configure one or more live pools in NodeOracle with node IDs registered in manager A.",
+        "Deploy or select manager B that supports INodeManager but does not contain those node IDs.",
+        "Call NodeOracle.setNodeManager(managerB) using NODE_UPDATER_ROLE.",
+        "Call getPrice for any previously configured pool, or trigger a loan health check using that oracle.",
+        "NodeOracle calls managerB.process(oldNodeId), which reverts because the node is not registered in manager B."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Liquidation bonuses have no safety bound and can enable self-liquidation losses",
+      "severity": "high",
+      "location": "liquidation/TargetHealthLiquidationEngine.sol:254-275 and 467-469",
+      "description": "Collateral bonus configuration checks only minBonus <= maxBonus. uint16 values up to 65535 are accepted, representing a maximum bonus of 655.35%. The contract documentation states that bonuses must be small enough for a newly liquidatable loan to be closable without bad debt, but neither addPool nor updatePoolBonuses enforces that property or any upper bound tied to the evaluator. Updated bonuses apply immediately to all existing positions.",
+      "impact": "A newly liquidatable borrower can repay only a small fraction of debt and seize all collateral. If LendingCore socialises bad debt, the remaining debt is written off against pool depositors; otherwise the attacker leaves an unsecured debt position while receiving the collateral. This can be repeated by borrowing to the solvency limit and self-liquidating after a small price or interest movement.",
+      "exploit_steps": [
+        "Configure a collateral pool with minBonus = 0 and maxBonus = 65535, and set the bonus ramp so a loan just below health 1e18 receives maxBonus.",
+        "Use an evaluator with approximately par collateral and borrow valuation, then create a loan whose health is just below 1e18.",
+        "Submit a liquidation request for the entire collateral position and only approximately collateralValue / 7.5535 of repayment.",
+        "TargetHealthLiquidationEngine accepts the request because the repayment value covers the collateral entitlement at the configured bonus.",
+        "LendingCore transfers all collateral to the liquidator while most debt remains. If socialiseBadDebt is enabled, the remaining debt is written off from the pool."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "LendingCore can permanently list a pool bound to a different router",
+      "severity": "medium",
+      "location": "lending-core/LendingCore.sol:591-599",
+      "description": "_addPool validates only IPool ERC-165 support. It does not check that IPool(pool).lendingCore() equals address(this). Listed pools cannot be removed; they can only be deprecated, and deprecated pools remain in _pools and are still queried by loanOf.",
+      "impact": "An incorrectly listed pool cannot execute routed operations through this LendingCore because BasePool.onlyLendingCore rejects the calls. Since it remains permanently listed, it continues to add external calls to every loan construction and can make health-dependent operations fail or consume excessive gas. If the foreign pool has positions, those positions are also included in this core's loanOf results even though this core cannot operate the pool.",
+      "exploit_steps": [
+        "Deploy or select a valid IPool whose lendingCore() is another LendingCore address, or whose lendingCore is address(0).",
+        "Grant POOL_LISTING_ROLE to an administrator and call addPool(foreignPool).",
+        "Call depositCollateral, withdrawCollateral, borrow, repay, or liquidate through this LendingCore for the listed pool.",
+        "The call reaches the pool, but BasePool.onlyLendingCore reverts with NotLendingCoreCaller because msg.sender is this LendingCore rather than the pool's configured router.",
+        "Deprecating the pool does not remove it from loanOf or restore routed access."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Partial repayments can transfer assets without reducing debt",
+      "severity": "high",
+      "location": "pool/lib/InterestMath.sol:67-75; pool/abstract/Borrowable.sol:493-499",
+      "description": "Borrowable computes the scaled debt to burn with `toScaledRepayment(amount, borrowIndex)`, which rounds down. When `amount * 1e18 < borrowIndex`, the result is zero. The pool nevertheless transfers the nonzero `repayment` from the caller before invoking `IDebtToken.burn`. `DebtToken.burn` only rejects a raw zero amount, and `MultiInterestDebtToken._burnDebt` permits a zero scaled amount, so the caller's assets are received while the borrower's debt and aggregate debt remain unchanged.",
+      "impact": "A liquidator can submit repeated small repayments that do not reduce the violator's debt but still seize collateral. With bad-debt socialisation enabled, the liquidator can drain collateral through such partial liquidations and cause the unchanged remaining debt to be written off, creating protocol losses. The same flaw also causes ordinary users or third parties to lose repayment assets without receiving any debt reduction.",
+      "exploit_steps": [
+        "Use a borrowable pool whose debt index has grown above 1e18, and create or wait for a liquidatable loan.",
+        "Submit a TargetHealthLiquidationEngine request with a nonzero borrow repayment smaller than `borrowIndex / 1e18` and a collateral seizure whose value is covered by that repayment under the configured bonus.",
+        "LendingCore accepts the request because the engine models the requested repayment as reducing the debt, but Borrowable transfers the repayment amount and `toScaledRepayment` returns zero.",
+        "The debt token burns zero scaled debt, leaving the violator's debt unchanged while the requested collateral is transferred to the liquidator.",
+        "Repeat the liquidation while collateral remains. If the last collateral is removed and socialisation is enabled, LendingCore writes off the remaining debt even though the liquidator never reduced it."
+      ],
+      "lens": "adversarial#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Adaptive borrow rates are manipulable with temporary liquidity",
+      "severity": "medium",
+      "location": "pool/irm/modules/borrow-rate/AdaptiveCurveBorrowRate.sol:197-218; pool/abstract/Borrowable.sol:597-600",
+      "description": "AdaptiveCurveBorrowRate adapts its target rate from the instantaneous utilization supplied on every stateful `borrowRate` call. Borrowable invokes that stateful call from permissionless operations such as deposits, withdrawals, and `syncInterestRate`, with no averaging or manipulation resistance. An attacker can temporarily add a large amount of liquidity, trigger a rate update while utilization is low, and remove the liquidity in the same transaction. The subsequent high-utilization update has zero elapsed time and therefore preserves the depressed target rate.",
+      "impact": "A borrower can repeatedly force the adaptive target rate downward immediately before an accrual period, reducing interest paid on outstanding debt. Depositors lose the corresponding interest yield. The manipulation is inexpensive when the attacker can use temporary capital or a flash-funded deposit and can be repeated whenever sufficient time has passed for target adaptation.",
+      "exploit_steps": [
+        "Use a pool configured with an AdaptiveCurveBorrowRate module and maintain outstanding debt while utilization is high.",
+        "Temporarily deposit a large amount of the pool asset, using external capital or a flash-funded position, so the pool's accounted idle liquidity makes utilization fall below the target.",
+        "Let the deposit operation's `_updateInterestRates` call AdaptiveCurveBorrowRate with the low utilization; the module adapts its target downward over the elapsed period and records the low utilization.",
+        "Withdraw the temporary deposit in the same block. The withdrawal updates rates again, but no time has elapsed, so the target remains depressed while utilization returns to its prior high level.",
+        "Keep the debt outstanding and allow interest to accrue at the manipulated lower target rate, or repeat the temporary-liquidity cycle before later updates."
+      ],
+      "lens": "adversarial#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Per-account collateral rounding lets dust-split borrowers retain collateral after bad-debt socialisation",
+      "severity": "medium",
+      "location": "lending-core/LendingCore.sol:438-452; lending-core/LendingCore.sol:539-547; pool/collateral/BorrowableCollateralToken.sol:46-53",
+      "description": "LendingCore determines whether a loan has collateral by calling `pool.collateralOf(account)` and omits positions whose returned underlying amount is zero. BorrowableCollateralToken implements that value with `pool.convertToAssets(shares)`, which rounds down. Consequently, an account can hold nonzero escrowed pool shares while `loanOf` reports no collateral whenever those shares are worth less than one underlying base unit. Bad-debt socialisation only checks whether `loanAfter.collaterals.length == 0`; it does not inspect the underlying collateral-token share balance. Splitting shares across many accounts makes the aggregate retained collateral arbitrarily larger than the one-unit rounding threshold.",
+      "impact": "After the pool share price falls below one underlying unit per share, an attacker can use many accounts whose collateral is individually rounded to zero to make the protocol treat each loan as collateral-free. A partial liquidation can then trigger write-off of the remaining debt without seizing those accounts' nonzero shares. If the share price later recovers, the attacker can withdraw the retained shares, converting protocol losses into recoverable value for the attacker.",
+      "exploit_steps": [
+        "Create many accounts and deposit collateral into a CollateralisableBorrowablePool, keeping each account's escrowed share balance small enough that it will later round to zero underlying.",
+        "Borrow against those positions while the share price is high enough for the loans to be established.",
+        "Cause or wait for the pool share price to fall below one underlying base unit per account's share balance, for example after a pool loss or debt write-off.",
+        "For each account, call `loanOf`; `BorrowableCollateralToken.collateralBalanceOf` returns zero after `convertToAssets` rounds down, so LendingCore omits the collateral position even though the collateral token still holds shares.",
+        "With TargetHealthLiquidationEngine active, liquidate each account using an empty collateral request and a small nonzero borrow repayment. The engine sees zero collateral, accepts the request, and LendingCore writes off the remaining debt because `loanAfter.collaterals.length` is zero.",
+        "After the share price recovers, withdraw the still-held collateral shares from the accounts; they were never burned or seized during liquidation."
+      ],
+      "lens": "adversarial#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Permissionless fee claims can perpetuate stale fee and interest-rate configuration",
+      "severity": "medium",
+      "location": "pool/abstract/Borrowable.sol:196-225",
+      "description": "claimFeeShares() calls _accrueInterest(), claims the stored fee shares, and mints them, but never calls _updateInterestRates(). The cached _fixedFeeBps, _splitFeeBps, and debt-token borrow rates are refreshed only by _updateInterestRates(), while _accrueInterest() applies the cached values. Consequently, after an administrator changes the fee registry or the IRM configuration, a permissionless claim continues accruing subsequent interest under the old cached configuration until some other caller performs a rate update.",
+      "impact": "An attacker can repeatedly call claimFeeShares() after each accrual period to keep a newly increased Onlend fee or borrow rate from taking effect in an otherwise inactive pool. This can deny fee revenue and allow debt to accrue at a stale lower rate. The attack remains effective until another user or operator calls syncInterestRate() or performs another operation that updates rates.",
+      "exploit_steps": [
+        "Deploy or use a Borrowable pool whose cached fee configuration and borrow rate are lower than the configuration that will be installed in the fee registry or IRM.",
+        "Have the authorized administrator update the fee registry or IRM configuration.",
+        "Wait until interest accrues, then call the permissionless claimFeeShares() function. _accrueInterest() uses the old cached fee and borrow-rate values, and the missing _updateInterestRates() leaves those values cached.",
+        "Repeat claimFeeShares() after each subsequent accrual interval. Each claim realizes interest without refreshing the new configuration, so the old fee/rate remains active.",
+        "The stale configuration ends only when a different caller invokes syncInterestRate() or another pool operation that reaches _updateInterestRates()."
+      ],
+      "lens": "adversarial#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Zero-valued borrowable collateral can bypass bad-debt liquidation and later be withdrawn",
+      "severity": "high",
+      "location": "lending-core/LendingCore.sol:443-452; pool/collateral/BorrowableCollateralToken.sol:46-53",
+      "description": "LendingCore.loanOf() includes collateral only when pool.collateralOf(account) is nonzero, and the socialisation branch treats loanAfter.collaterals.length == 0 as proof that the violator has no collateral. For BorrowableCollateralToken, collateralBalanceOf() is IERC4626(pool()).convertToAssets(balanceOf(account)), rounded down. Therefore, a nonzero escrowed share balance whose current conversion rounds to zero is omitted from the loan entirely. During a TargetHealthLiquidationEngine liquidation, an attacker can request a small nonzero repayment with no collateral seizure; the engine accepts this when the projected loan has no collateral, and LendingCore then writes off all remaining debt because the omitted share balance makes loanAfter.collaterals empty. The collateral-token shares are never burned and remain withdrawable.",
+      "impact": "When socialiseBadDebt is enabled, an attacker who holds debt and borrowable-collateral shares that currently round to zero can cause nearly all of their debt to be written off while retaining the shares. The loss is charged to pool depositors. If the pool share price later recovers, the retained shares can become materially valuable, making the attacker\u2019s retained collateral more than mere dust.",
+      "exploit_steps": [
+        "Use a CollateralisableBorrowablePool with socialiseBadDebt enabled and a TargetHealthLiquidationEngine configured as the LendingCore liquidation engine.",
+        "Obtain borrowable collateral shares and borrow against them while their convertToAssets value is nonzero and the loan is initially valid.",
+        "Cause or wait for the pool share price to fall sufficiently that the attacker\u2019s nonzero collateral-token balance converts to zero underlying units under BorrowableCollateralToken.collateralBalanceOf(). This can occur after a pool loss or bad-debt write-off.",
+        "Call LendingCore.liquidate() against the attacker\u2019s own account, requesting no collateral positions and a small nonzero repayment for one borrow position.",
+        "TargetHealthLiquidationEngine resolves no collateral seizure, accepts the small repayment because the collateral entitlement is zero, and leaves remaining collateral and debt arrays empty/nonzero respectively.",
+        "LendingCore repays the small amount, sees loanAfter.collaterals.length == 0, and calls writeOffDebt() for the remaining debt.",
+        "After the debt is written off, withdraw the still-held collateral shares through withdrawCollateral(). Any subsequent recovery in the pool share price benefits the attacker while the written-off debt remains a loss to depositors."
+      ],
+      "lens": "adversarial#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Staleness circuit breaker accepts an unchecked stale fallback",
+      "severity": "high",
+      "location": "oracle/node-manager/lib/nodes/StalenessCircuitBreakerNode.sol:34-38",
+      "description": "When the primary output exceeds the staleness tolerance, the node immediately returns the optional fallback output without checking the fallback timestamp or recursively enforcing its freshness. A fallback AggregatorV3, constant, or external node can therefore be arbitrarily old while still being accepted as the current price.",
+      "impact": "During a primary-feed outage or stale period, lending valuations can silently switch to an old price. If the fallback overvalues collateral, an attacker can borrow or withdraw against collateral at a price that is no longer realizable, causing losses to pool depositors.",
+      "exploit_steps": [
+        "Configure a staleness circuit breaker with a primary price feed and a fallback feed whose last observation is sufficiently old.",
+        "Allow the primary feed to become stale while the fallback remains unchanged.",
+        "Wait for the primary output timestamp to fall outside the configured tolerance.",
+        "Call the oracle through the lending evaluator; the circuit breaker returns the stale fallback instead of reverting.",
+        "Borrow the maximum amount or withdraw collateral using the inflated fallback valuation, leaving the pool with undercollateralised debt."
+      ],
+      "lens": "temporal_staleness#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Future-dated feed timestamps bypass the staleness check",
+      "severity": "medium",
+      "location": "oracle/node-manager/lib/nodes/AggregatorV3Node.sol:30-40 and oracle/node-manager/lib/nodes/StalenessCircuitBreakerNode.sol:25-31",
+      "description": "AggregatorV3Node accepts any nonzero updatedAt, including timestamps in the future, and returns it unchanged. StalenessCircuitBreakerNode only checks whether `block.timestamp - tolerance <= timestamp`; a future timestamp always satisfies this condition and is treated as fresh.",
+      "impact": "A stale or otherwise invalid feed value with a future timestamp can remain accepted by the oracle indefinitely until wall-clock time catches up. If the value overstates collateral or understates debt, attackers can borrow against an invalid price and create bad debt.",
+      "exploit_steps": [
+        "Use an AggregatorV3-compatible feed that returns an old price together with an `updatedAt` timestamp later than the current block timestamp.",
+        "Register the feed, optionally wrapped in a staleness circuit breaker.",
+        "Query the price after the real market price has moved materially.",
+        "The breaker accepts the old value because its timestamp is in the future.",
+        "Borrow against the overvalued collateral or withdraw collateral while the invalid price remains accepted."
+      ],
+      "lens": "temporal_staleness#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Zero sequencer start time is accepted as an active sequencer",
+      "severity": "high",
+      "location": "oracle/node-manager/lib/nodes/SequencerUptimeNode.sol:45-53",
+      "description": "The sequencer uptime node accepts `answer == 0` and computes `block.timestamp - startedAt` without rejecting `startedAt == 0`. Consequently, an incomplete or malformed uptime round reporting an up status with zero start time passes even a nonzero grace-period check.",
+      "impact": "During a sequencer outage or when the uptime feed is incomplete, the node can still release the parent price instead of failing closed. On an L2, stale pre-outage prices can then be used to approve borrowing or prevent liquidation, producing bad debt.",
+      "exploit_steps": [
+        "Configure a sequencer uptime node around a lending price graph with a parent price feed.",
+        "Cause the uptime feed to return `answer = 0` and `startedAt = 0` while the parent price is stale or the sequencer is not safely operational.",
+        "Process the node; the subtraction from zero produces a large elapsed duration and the grace-period condition passes.",
+        "Use the resulting price in the lending evaluator.",
+        "Borrow or withdraw using the stale parent valuation before the feed is corrected."
+      ],
+      "lens": "temporal_staleness#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Claiming fee shares never refreshes cached Onlend fee parameters",
+      "severity": "medium",
+      "location": "pool/abstract/Borrowable.sol:196-225",
+      "description": "`claimFeeShares` calls `_accrueInterest`, which calculates fees using the cached `_fixedFeeBps` and `_splitFeeBps`, then mints the stored fee shares. Unlike deposits, withdrawals, borrowing, repayment, and `syncInterestRate`, it never calls `_updateInterestRates`. As a result, a change in the shared fee registry is not picked up after a fee-share claim, and interest accrued between repeated claims continues using the old fee configuration.",
+      "impact": "A permissionless caller can repeatedly claim fee shares to keep a changed registry configuration from becoming effective. If fees were increased, Onlend loses the additional fees for the entire period until another non-claim operation or explicit rate synchronization occurs; if fees were decreased, borrowers or operators are charged stale higher fees.",
+      "exploit_steps": [
+        "Deploy or configure a borrowable pool with a nonzero cached fee configuration and outstanding debt so fee shares accrue.",
+        "Have the fee administrator change the pool's fee configuration in `OnlendFeeRegistry`.",
+        "After interest accrues, call `claimFeeShares`; the pool accrues using the old cached fees and then claims the stored shares without refreshing the cache.",
+        "Repeat `claimFeeShares` after additional interest accrues. Each claim continues to use the old cached configuration.",
+        "Observe that the new registry fees remain unapplied until a different operation calls `_updateInterestRates`, causing protocol fee leakage or stale borrower charges."
+      ],
+      "lens": "temporal_staleness#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Fee-share claims leave interest rates and fee configuration stale",
+      "severity": "medium",
+      "location": "pool/abstract/Borrowable.sol:196-226",
+      "description": "claimFeeShares() calls _accrueInterest(), which advances the debt token's accounting to the current timestamp using the previously stored borrow rate, retention rate, and Onlend fee configuration. It then mints the accrued fee shares but never calls _updateInterestRates(). Consequently, _fixedFeeBps, _splitFeeBps, and the debt token's stored IRM rates remain stale after this state-changing operation. The next interval therefore accrues under parameters that may already have been changed in the fee registry or IRM.",
+      "impact": "After an administrator raises fees or borrow rates, a borrower can keep the old, more favorable terms active until another operation updates the rates. Conversely, a fee increase can be skipped for an interval, causing fee leakage to depositors, the operator, or Onlend.",
+      "exploit_steps": [
+        "Create a borrowable pool with outstanding debt and nonzero fee-share accrual, and configure a positive borrow rate and/or Onlend fee.",
+        "Change the pool's fee registry configuration or IRM configuration so that the new fee or borrow rate is higher than the currently stored value.",
+        "Before any normal pool operation or syncInterestRate call, call claimFeeShares(). The function accrues interest with the old values, claims the fee shares, and leaves the old values stored because _updateInterestRates() is omitted.",
+        "Repeat the claim in subsequent blocks while fee shares accrue, or wait for another operation to occur later. Interest accrued between claims continues using the stale borrow rate and fee configuration."
+      ],
+      "lens": "temporal_staleness#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Future-dated oracle observations bypass staleness protection",
+      "severity": "medium",
+      "location": "oracle/node-manager/lib/nodes/AggregatorV3Node.sol:27-40 and oracle/node-manager/lib/nodes/StalenessCircuitBreakerNode.sol:25-38",
+      "description": "AggregatorV3Node.process accepts the aggregator's updatedAt value without checking that it is not in the future. StalenessCircuitBreakerNode then considers an observation fresh whenever block.timestamp - stalenessTolerance <= primaryNode.timestamp. A future timestamp therefore remains fresh regardless of how old the actual answer is. The same future-timestamp assumption exists in YieldTrackingBorrowRate._targetRate(), where Math.saturatingSub(block.timestamp, updatedAt) evaluates to zero for a future updatedAt.",
+      "impact": "A stale or manipulated price can remain accepted by a staleness circuit breaker and be used by FactorLoanEvaluator or TargetHealthLiquidationEngine, allowing borrowing against an outdated inflated price or delaying liquidations. A stale future-dated APR can also bypass the fallback rate and keep borrowing rates based on obsolete data.",
+      "exploit_steps": [
+        "Use or configure an AggregatorV3-compatible feed that returns an outdated answer together with an updatedAt timestamp greater than the current block timestamp.",
+        "Register an AGGREGATOR_V3 node for that feed and place it behind a STALENESS_CIRCUIT_BREAKER node.",
+        "After the real-world observation should be stale, call the configured NodeOracle or a consumer such as FactorLoanEvaluator. The breaker accepts the primary output because its future timestamp satisfies the freshness comparison.",
+        "Use the resulting stale price in a collateral valuation and borrow against the overstated collateral, or configure the same future-dated observation as a YieldTrackingBorrowRate source so the stale fallback is not selected."
+      ],
+      "lens": "temporal_staleness#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Zero oracle prices make borrow debt invisible",
+      "severity": "high",
+      "location": "oracle/node-manager/lib/nodes/AggregatorV3Node.sol:30-40; loan/FactorLoanEvaluator.sol:249-259",
+      "description": "AggregatorV3Node rejects negative answers but explicitly accepts an answer of zero and returns a zero price. FactorLoanEvaluator treats a loan with zero effective borrow value as having maximum health: when effectiveBorrow == 0, getLoanHealth returns type(uint256).max. Consequently, a pool whose configured oracle returns zero can issue debt without collateral and the resulting debt is never liquidatable.",
+      "impact": "An attacker can borrow the pool's available liquidity without collateral. The debt is valued at zero, so health checks pass and liquidation is permanently disabled for that loan, causing lender losses.",
+      "exploit_steps": [
+        "Use an AggregatorV3 feed whose latestRoundData returns answer = 0 and a nonzero updatedAt.",
+        "Configure an AGGREGATOR_V3 node for that feed and assign the node to the pool's asset in NodeOracle.",
+        "Configure FactorLoanEvaluator for the pool with valid collateral and borrow factors.",
+        "Call LendingCore.borrow for a positive amount while holding no collateral.",
+        "FactorLoanEvaluator computes effectiveBorrow = 0 and returns maximum health, so the borrow succeeds and cannot subsequently be liquidated."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Vault share price rounds low-value shares down to a zero oracle price",
+      "severity": "high",
+      "location": "oracle/node-manager/lib/nodes/VaultSharePriceNode.sol:43-49",
+      "description": "The node obtains the vault rate with vault.convertToAssets(10 ** vault.decimals()). ERC-4626 conversion rounds down in underlying base units. If one whole share is worth less than one underlying base unit, the rate becomes zero. The subsequent price calculation therefore returns zero without rejecting the configuration. The minimum representable value is dictated by the underlying asset's raw-unit precision, so a high-decimal share asset can be silently priced at zero when its real value is below one low-decimal underlying unit.",
+      "impact": "A legitimate low-value vault share can produce a zero oracle price. If that vault-share token is used as a lending pool asset, FactorLoanEvaluator values its debt at zero, allowing uncollateralized borrowing and preventing liquidation.",
+      "exploit_steps": [
+        "Use an ERC-4626 vault whose share supply is large enough that convertToAssets(10 ** vault.decimals()) returns zero, such as a high-decimal share token representing less than one raw unit of a low-decimal underlying asset per whole share.",
+        "Register a VAULT_SHARE_PRICE node using that vault and configure NodeOracle to use it for a lending pool.",
+        "Borrow from the pool without collateral.",
+        "The vault node returns price = 0, so FactorLoanEvaluator returns maximum health because the debt's oracle value is zero.",
+        "Repeat borrowing up to the pool's available liquidity; the resulting debt is not liquidatable."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Small repayments can transfer assets without reducing debt",
+      "severity": "medium",
+      "location": "pool/lib/InterestMath.sol:67-75; pool/abstract/Borrowable.sol:480-500",
+      "description": "Borrowable transfers repayment before the debt token burns the corresponding scaled amount. InterestMath.toScaledRepayment rounds down: scaledAmount = amount * 1e18 / borrowIndex. Once borrowIndex exceeds 1e18, a small positive repayment can convert to zero scaled debt. The pool still transfers the positive repayment amount, while _burnDebt burns zero scaled units and leaves the borrower's debt unchanged.",
+      "impact": "Borrowers can lose underlying assets that do not reduce their debt. Repeated partial repayments can drain funds from a borrower while leaving the account's health and liquidation exposure unchanged.",
+      "exploit_steps": [
+        "Borrow 1 underlying base unit when the borrow index is 1e18, creating one scaled debt unit.",
+        "Allow interest to accrue until the borrow index is greater than 1e18; the debt balance is then at least 2 underlying base units because toActualDebt rounds up.",
+        "Call LendingCore.repay with amount = 1.",
+        "Borrowable transfers 1 unit from the payer and calls debtToken.burn with amount = 1.",
+        "toScaledRepayment(1, borrowIndex) floors to zero, so no scaled debt is burned and the debt remains unchanged."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Unbounded liquidation bonuses can manufacture bad debt",
+      "severity": "high",
+      "location": "liquidation/TargetHealthLiquidationEngine.sol:399-405 and 493-510",
+      "description": "Collateral bonuses are validated only with minBonus <= maxBonus. A uint16 maximum bonus, including 10000 bps or more, is accepted without checking it against the loan evaluator's collateral factor. The entitlement formula allows a liquidator to seize all collateral while repaying collateralValue / (1 + bonus). When all collateral is seized, the target-health and dust checks are skipped even if substantial debt remains.",
+      "impact": "With a sufficiently large valid bonus, a borrower can self-liquidate a nearly solvent position, repay only a fraction of its debt, recover all collateral, and leave the remaining debt as bad debt. If socialiseBadDebt is enabled, the remaining debt is immediately written off against pool depositors.",
+      "exploit_steps": [
+        "Configure FactorLoanEvaluator with a collateral factor of 10000 bps and a borrow factor of 10000 bps.",
+        "Configure TargetHealthLiquidationEngine with maxBonus = 10000 bps for that collateral; the configuration passes _checkBonusRange.",
+        "Create a position with collateral value 99 and debt value 100, making health slightly below 1e18 and therefore liquidatable.",
+        "Have the borrower call liquidate on itself, requesting all collateral and a repayment of 50.",
+        "The engine calculates the required repayment for 99 collateral at a 100% bonus as ceil(99 / 2) = 50, so entitlement passes.",
+        "The remaining loan has debt but no collateral, so _checkTargetHealth and _checkDust do not prevent the liquidation.",
+        "The borrower receives all collateral while 50 debt remains; with bad-debt socialisation enabled, LendingCore writes off that remainder."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Future-dated feed timestamps bypass staleness protection",
+      "severity": "medium",
+      "location": "oracle/node-manager/lib/nodes/AggregatorV3Node.sol:21-40; oracle/node-manager/lib/nodes/StalenessCircuitBreakerNode.sol:25-38",
+      "description": "AggregatorV3Node accepts any nonzero updatedAt, including a timestamp in the future. StalenessCircuitBreakerNode checks only block.timestamp - tolerance <= primary.timestamp, so a future-dated answer is always considered fresh. There is no validation that the feed timestamp is at or before the current block timestamp.",
+      "impact": "A stale or otherwise invalid price can remain accepted by a staleness-protected oracle until the chain timestamp catches up. An inflated future-dated price can enable excess borrowing, while a deflated one can block liquidations or cause collateral to be seized at an invalid valuation.",
+      "exploit_steps": [
+        "Use an aggregator whose latestRoundData returns a valid answer with updatedAt set to a timestamp substantially later than the current block timestamp.",
+        "Register the aggregator node and wrap it in a staleness circuit breaker with a finite tolerance.",
+        "Configure the resulting node as the pool's oracle price source.",
+        "The staleness check evaluates block.timestamp - tolerance <= futureUpdatedAt and returns the primary price as fresh.",
+        "Borrow against the stale price or wait for the true market price to move while the future-dated answer continues bypassing the circuit breaker."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Liquidation after-hooks receive stale write-off amounts",
+      "severity": "medium",
+      "location": "lending-core/LendingCore.sol:443-462",
+      "description": "During bad-debt socialisation, borsWrittenOff is copied from loanAfter.borrows. The loop assigns LoanPosition memory borWrittenOff = borsWrittenOff[i] and updates borWrittenOff.amount, which modifies only the local copy. The borsWrittenOff array itself retains the original pre-write-off debt amounts, yet that unchanged array is passed to the LC_LIQUIDATE AFTER hook.",
+      "impact": "Liquidation integrations that use the AFTER hook's write-off amounts can record or reward the wrong value. A hook can believe the original debt was written off even when the pool wrote off a different amount, resulting in incorrect external accounting or overpayment of liquidation-related rewards.",
+      "exploit_steps": [
+        "Enable bad-debt socialisation and configure a custom LC_LIQUIDATE AFTER hook that decodes and acts on borsWrittenOff.",
+        "Liquidate a position that retains debt after collateral seizure.",
+        "LendingCore calls pool.writeOffDebt and receives the actual written-off amount, but stores it only in the local borWrittenOff copy.",
+        "The AFTER hook receives borsWrittenOff with the original remaining debt amount instead of the actual write-off amount.",
+        "The hook records or distributes value using the stale amount."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Zero-valued debt oracle prices bypass collateral checks",
+      "severity": "high",
+      "location": "loan/FactorLoanEvaluator.sol:239-259; oracle/node-manager/lib/nodes/AggregatorV3Node.sol:30-40",
+      "description": "FactorLoanEvaluator treats a loan as maximally healthy whenever effectiveBorrow is zero. OracleConsumer's conversion preserves a zero price, while AggregatorV3Node explicitly accepts an oracle answer of zero and returns a zero price. The same condition can arise from a VaultSharePriceNode rate rounding down to zero for a sufficiently cheap share. Consequently, a nonzero debt position can be valued as zero instead of causing the oracle read or health check to fail.",
+      "impact": "If the configured debt asset has a zero-valued oracle price, an attacker can borrow pool liquidity without collateral because the resulting loan health is type(uint256).max. The pool can lose all available idle liquidity, and the zero price also bypasses USD-denominated exposure caps.",
+      "exploit_steps": [
+        "Configure a FactorLoanEvaluator and active borrowable pool whose debt asset is priced through an oracle path that returns zero, such as an AggregatorV3 feed with answer 0 or a VaultSharePriceNode whose convertToAssets result rounds to zero.",
+        "Ensure the pool has idle liquidity and the attacker has no collateral.",
+        "Call LendingCore.borrow for an amount no greater than the pool's idle liquidity.",
+        "The evaluator computes effectiveBorrow as zero and returns maximum health at FactorLoanEvaluator.sol:258, so LendingCore accepts the borrow and transfers the assets to the attacker.",
+        "Repeat against the pool or other pools using the same zero-valued debt asset until available liquidity is drained."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Unbounded liquidation bonus enables self-liquidation bad-debt extraction",
+      "severity": "high",
+      "location": "liquidation/TargetHealthLiquidationEngine.sol:464-469 and 503-510",
+      "description": "Collateral bonus validation only checks minBonus <= maxBonus. Both values are uint16 values interpreted with four decimals, so the maximum accepted bonus is 655.35%, and no bound relates the bonus to the evaluator's collateral factor. The entitlement calculation then allows a liquidator to seize collateral worth 1 + bonus times the repayment value. When the bonus is larger than the collateral discount permits, a newly liquidatable borrower can seize all collateral while repaying only a fraction of the debt; because noCollateralLeft bypasses the dust rule, the remaining debt can then be socialised.",
+      "impact": "A borrower can borrow against collateral, self-liquidate, recover substantially more collateral than the repayment they provide, and have the remaining debt written off when bad-debt socialisation is enabled. The difference is an actual loss to pool depositors.",
+      "exploit_steps": [
+        "Configure a collateral pool with a collateral factor of 8000 (80%) and configure TargetHealthLiquidationEngine with minBonus 0 and maxBonus 20000 (200%); this boundary-valid configuration passes _checkBonusRange.",
+        "Enable bad-debt socialisation in LendingCore and configure the target health engine with a nonzero close-out threshold and a zero or otherwise permissive minLeftoverValue.",
+        "Deposit 100 units of collateral and borrow 81 units, making the evaluator health slightly below 1e18 and therefore liquidatable.",
+        "Call LendingCore.liquidate against the same account, requesting type(uint256).max collateral and a maximum repayment of 34 units.",
+        "The engine calculates the required repayment as ceil(100 / 3) = 34, accepts the request, and leaves approximately 47 units of debt after all collateral is seized.",
+        "Because no collateral remains, the target-health and dust checks pass; LendingCore then writes off the remaining debt, while the liquidator receives all 100 collateral units for only 34 repaid."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Sequencer uptime node accepts an invalid zero timestamp",
+      "severity": "medium",
+      "location": "oracle/node-manager/lib/nodes/SequencerUptimeNode.sol:45-53",
+      "description": "The node rejects nonzero sequencer answers but never rejects startedAt == 0. With answer == 0 and startedAt == 0, block.timestamp - startedAt is always larger than any ordinary grace period, so the node immediately returns the parent price. A zero timestamp represents an uninitialized or incomplete status observation, not a valid sequencer restart time.",
+      "impact": "A price graph can be treated as sequencer-safe immediately after an invalid or incomplete uptime-feed response. During or immediately after an L2 outage, stale parent prices can therefore be used for borrowing, health checks, and liquidation decisions, potentially allowing undercollateralized borrowing or incorrect liquidations.",
+      "exploit_steps": [
+        "Register a SEQUENCER_UPTIME node around a parent price node with a positive grace period.",
+        "Have the uptime feed return answer 0 and startedAt 0.",
+        "Process the node before the configured grace period that should have followed a real sequencer restart.",
+        "The check at line 51 evaluates block.timestamp - 0 < gracePeriod as false for a normal grace period, so the stale parent output is returned instead of reverting.",
+        "Use the resulting oracle price in LendingCore borrowing or liquidation operations while the parent price is stale."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Dust repayments transfer assets without reducing debt",
+      "severity": "medium",
+      "location": "pool/abstract/Borrowable.sol:480-500; pool/lib/InterestMath.sol:67-75",
+      "description": "Borrowable._repay accepts any nonzero repayment, transfers that amount from the caller, and calls DebtToken.burn. MultiInterestDebtToken converts the repayment to scaled debt with floor rounding. Once the borrow index is greater than 1e18, a repayment smaller than borrowIndex / 1e18 converts to zero scaled debt, but no check rejects that result. ERC20 burn(account, 0) succeeds, so the underlying is transferred while the borrower's debt remains unchanged.",
+      "impact": "Repayers and liquidators can lose underlying without receiving any debt reduction. In liquidation paths, a dust repayment can be accepted by the liquidation engine while the debt burn is zero, after which collateral may be seized and the unchanged residual debt may be written off.",
+      "exploit_steps": [
+        "Create debt in a borrowable pool and allow any positive interest to accrue so the assigned IRM borrow index becomes greater than 1e18.",
+        "Ensure the account has more than one raw unit of outstanding debt; with an index greater than 1e18, a one-unit repayment converts to zero scaled debt.",
+        "Call LendingCore.repay(pool, 1, account), or submit a liquidation whose repayment amount is one raw unit.",
+        "Borrowable._repay transfers one underlying unit from the caller and calls DebtToken.burn(account, 1).",
+        "InterestMath.toScaledRepayment(1, borrowIndex) returns zero, so MultiInterestDebtToken burns zero scaled debt and the account's debt remains unchanged.",
+        "Repeat the operation or combine it with a liquidation that seizes collateral, causing transferred funds or liquidation accounting to diverge from actual debt reduction."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Vault share exchange-rate rounding can produce a zero asset price",
+      "severity": "medium",
+      "location": "oracle/node-manager/lib/nodes/VaultSharePriceNode.sol:43-49",
+      "description": "The node derives the exchange rate by calling convertToAssets(10 ** vault.decimals()), which returns an integer asset-base-unit amount rounded down. If one whole share is worth less than one raw unit of the vault asset, the rate becomes zero. The subsequent price calculation propagates that zero without rejecting it. This makes the minimum representable price depend on the asset-side raw unit rather than preserving the share-side precision.",
+      "impact": "Legitimately low-valued vault shares can be priced at zero. If the resulting share token is used as a debt asset, this feeds the zero-debt-price health bypass and permits uncollateralized borrowing; if used as collateral, all such collateral is silently treated as worthless.",
+      "exploit_steps": [
+        "Use an ERC-4626 vault whose share-to-asset exchange rate is below one raw unit of the underlying asset per whole share, for example because the share token has comparatively coarse decimals or the vault has a very low asset/share ratio.",
+        "Register a VAULT_SHARE_PRICE node for that vault with a nonzero parent underlying price.",
+        "Process the node: convertToAssets(10 ** vault.decimals()) returns zero, so rate is zero and the node returns price zero.",
+        "Configure NodeOracle to use this node for a pool whose underlying share token can be borrowed.",
+        "Borrow from the pool without collateral; the zero oracle price causes the evaluator to report maximum health instead of valuing the debt."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "",
+      "poc": null
+    }
+  ]
+}

@@ -1,0 +1,652 @@
+{
+  "_meta": {
+    "target": "/home/tigefrake/Documents/Web3/Contests/Sherlock/workspace/uniswap__v4-periphery/src",
+    "codebase_chars": 604384,
+    "mode": "lenses-judged",
+    "model": "openai/gpt-5.6-luna"
+  },
+  "findings": [
+    {
+      "title": "Permissionless execute plans can sweep residual MarginRouter funds from other users",
+      "severity": "medium",
+      "location": "MarginRouter.sol:366-374, 541-545, 788-796",
+      "description": "The public `execute` interpreter exposes `Actions.SWEEP` to every caller. `_handleCoreAction` maps the caller-supplied recipient and invokes `_sweep`, which transfers the router's entire balance of the selected currency without any per-user accounting or authorization. Although the documentation says execute plans should clear residuals, the contract does not enforce that residuals belong to the current caller or that the router is zeroed before another caller can sweep them.",
+      "impact": "A later untrusted caller can take ERC-20 or native currency left on the shared MarginRouter by a previous user's arbitrary execute plan, a malformed route, or another residual-producing path. The attacker can select themselves as the sweep recipient and drain the entire residual balance.",
+      "exploit_steps": [
+        "Have a victim execute a plan that leaves currency `X` on the MarginRouter, such as a route or take action whose output is retained by the router instead of being swept in the same plan.",
+        "Call `MarginRouter.execute` with unlock data containing a single `Actions.SWEEP` action encoded as `(X, attackerAddress)` and a valid deadline.",
+        "During the unlock callback, `_handleCoreAction` calls `_sweep`, which transfers the router's full `X` balance to `attackerAddress` without checking the victim or any ownership record."
+      ],
+      "lens": "accounting#1, access_control#2, external_calls#1, adversarial#1",
+      "judge_note": "4 pass(es): accounting#1, access_control#2, external_calls#1, adversarial#1. Condition: The router holds a nonzero ERC-20 or native residual balance from a prior execute plan or unsolicited transfer. execute exposes SWEEP without associating balances with the creating caller, and address(1) resolves to the current caller. A later caller can therefore transfer residual router funds to itself.",
+      "poc": null
+    },
+    {
+      "title": "Full close cannot exit debt-only accounts",
+      "severity": "medium",
+      "location": "MarginRouter.sol:_closePosition and _decreasePlan",
+      "description": "When a position has nonzero debt but zero collateral, _closePosition calls _decreasePlan with collateralBefore == 0. The plan encodes ACCOUNT_WITHDRAW_COLLATERAL with amount 0, but 0 is OPEN_DELTA. During execution, _withdrawCollateral replaces OPEN_DELTA with _getFullDebt(market.collateral), which is the collateral consumed by the swap and therefore nonzero. The account then attempts to withdraw that amount from a lending position whose collateral balance is zero, causing the close to revert. The code's own interface documentation acknowledges that debt against zero collateral cannot be closed through this flow.",
+      "impact": "A debt-only account, which can arise after liquidation or venue-side state changes leaving residual debt, cannot be closed through the advertised decreasePosition full-close path. The user's position remains stuck in the router flow and requires an out-of-band owner escape-hatch or custom execute plan.",
+      "exploit_steps": [
+        "Create a margin account with debt and collateral in a supported lending venue.",
+        "Cause the collateral to be fully removed or liquidated while leaving a nonzero residual debt.",
+        "Call decreasePosition with debtToRepay set to type(uint256).max and a valid nonzero maxCollateralIn.",
+        "Provide a route that sells collateral for enough debt to satisfy ASSERT_ACCOUNT_BALANCE.",
+        "The plan reaches ACCOUNT_WITHDRAW_COLLATERAL with amount OPEN_DELTA because collateralBefore was zero.",
+        "_withdrawCollateral resolves this to the router's nonzero collateral delta and the lending venue reverts because the account has no collateral to withdraw; the entire close transaction fails."
+      ],
+      "lens": "lifecycle#1, edge_case_boundary#2",
+      "judge_note": "2 pass(es): lifecycle#1, edge_case_boundary#2. Condition: A position has nonzero debt but zero collateral, typically after liquidation or another venue-side state change. Full close passes zero as the withdrawal amount, but zero is OPEN_DELTA and is replaced with the router's swap collateral debt. The account then attempts to withdraw collateral from a position with none, causing the close to revert.",
+      "poc": null
+    },
+    {
+      "title": "Delta-based liquidity minting is manipulable because it lacks a minimum-liquidity bound",
+      "severity": "medium",
+      "location": "PositionManager.sol:308-333 and PositionManager.sol:394-415",
+      "description": "The deprecated `_increaseFromDeltas` and `_mintFromDeltas` paths derive the liquidity amount from the PoolManager's current token credits using `LiquidityAmounts.getLiquidityForAmounts(...)`, then only validate `amount0Max` and `amount1Max`. These are upper bounds on token consumption and do not assert a minimum amount of liquidity minted. A trader can therefore manipulate the pool price before the victim's transaction so that the same credited token amounts produce substantially less liquidity, while the maximum-input checks still pass. The source comments explicitly acknowledge that these paths are vulnerable to sandwich attacks and that the max checks do not protect against reduced liquidity.",
+      "impact": "A victim using either public delta-based action can receive materially less liquidity and therefore a smaller fee-earning position than expected despite supplying the intended token credits. An attacker can front-run and back-run the pool price around the victim's transaction to cause this adverse execution.",
+      "exploit_steps": [
+        "The victim constructs a transaction that credits token0/token1 to the PositionManager and invokes `MINT_POSITION_FROM_DELTAS` or `INCREASE_LIQUIDITY_FROM_DELTAS` with only `amount0Max` and `amount1Max` bounds.",
+        "An attacker front-runs the transaction with a swap that moves the pool price close to or beyond one of the victim's tick boundaries.",
+        "During the victim's transaction, `_mintFromDeltas` or `_increaseFromDeltas` reads the manipulated `sqrtPriceX96` and computes liquidity from the current price using `getLiquidityForAmounts`.",
+        "The computed liquidity is limited by the now-unfavorable side of the position and is substantially lower than it would have been at the expected price.",
+        "The position modification succeeds because the resulting principal amounts do not exceed the supplied maximums; no minimum-liquidity or minimum-position-size check rejects the reduced result.",
+        "The attacker back-runs the price toward its original level, leaving the victim with an under-sized liquidity position."
+      ],
+      "lens": "lifecycle#2, math_precision#1, math_precision#2, adversarial#1, adversarial#2, temporal_staleness#1, temporal_staleness#2",
+      "judge_note": "7 pass(es): lifecycle#2, math_precision#1, math_precision#2, adversarial#1, adversarial#2, temporal_staleness#1, temporal_staleness#2. Condition: The victim uses the deprecated delta-based mint or increase path and the pool price can be moved before execution. Both paths calculate liquidity from current spot price and positive credits, then enforce only maximum token-input bounds. Price manipulation can therefore make the transaction succeed with materially less liquidity than the supplied credits would otherwise produce.",
+      "poc": null
+    },
+    {
+      "title": "Permissioned emergency unwind skips the burn lifecycle callback",
+      "severity": "medium",
+      "location": "hooks/permissionedPools/PermissionedPositionManager.sol:76-121",
+      "description": "`unwindPosition` removes the subscriber and calls `BURN_POSITION`, but it never invokes `_removeSubscriberAndNotifyBurn`. The normal `PositionManager._burn` path invokes `notifyBurn` with the owner, position information, liquidity, and accrued fees. The emergency path instead only attempts `notifyUnsubscribe` and then deletes any reattached subscriber before burning, so a subscriber receives no burn notification for the destroyed position.",
+      "impact": "Subscriber contracts that use `notifyBurn` to finalize accounting, release escrow, settle claims, or record the terminal liquidity/fee state retain stale lifecycle state after the NFT and underlying position have been destroyed. This can leave subscriber-managed user funds or accounting permanently locked or inconsistent specifically on the administrator force-close path.",
+      "exploit_steps": [
+        "An LP mints a permissioned position and subscribes it to a subscriber contract whose terminal accounting is performed in `notifyBurn`.",
+        "The permissioned-token administrator calls `unwindPosition` for that NFT, using the emergency path rather than the normal user burn path.",
+        "`unwindPosition` calls `_unsubscribe` and may notify `notifyUnsubscribe`, but then executes `BURN_POSITION`; the dispatcher clears the NFT and liquidity without calling `notifyBurn`.",
+        "The subscriber's burn-dependent cleanup never executes even though the position has irreversibly left the NFT and PoolManager lifecycle, leaving its external state or escrow stale."
+      ],
+      "lens": "lifecycle#2",
+      "judge_note": "1 pass(es): lifecycle#2. Condition: A permissioned admin calls unwindPosition on a subscribed position whose subscriber depends on notifyBurn. The emergency path unsubscribes and clears the subscriber before burning, so it never invokes notifyBurn. Subscriber-side escrow or terminal accounting that requires that callback can remain stale or locked after the forced unwind.",
+      "poc": null
+    },
+    {
+      "title": "PositionManager residual balances can be swept by any caller",
+      "severity": "medium",
+      "location": "PositionManager.sol:182-187 and PositionManager.sol:271-274, PositionManager.sol:498-502",
+      "description": "modifyLiquiditiesWithoutUnlock is callable by anyone and only applies isNotLocked; it does not require the PoolManager to be unlocked or otherwise restrict execution to an authorized caller. Its dispatcher supports SWEEP, and _sweep transfers the PositionManager's entire balance of the selected currency to the supplied recipient. Because address(1) is mapped to msgSender, any caller can direct residual native or ERC-20 balances to themselves.",
+      "impact": "Any native currency or ERC-20 tokens left in PositionManager, including excess msg.value or dust from a user's liquidity operation, can be permanently stolen by the next permissionless caller.",
+      "exploit_steps": [
+        "A user calls modifyLiquidities with more native value than the actions consume, or otherwise leaves an ERC-20 balance on PositionManager.",
+        "After the user's transaction completes, an attacker calls modifyLiquiditiesWithoutUnlock with one SWEEP action.",
+        "The attacker encodes the residual currency and recipient address(1).",
+        "The call passes isNotLocked, dispatches SWEEP without needing a PoolManager unlock, maps address(1) to the attacker, and transfers the entire PositionManager balance to the attacker."
+      ],
+      "lens": "access_control#2, adversarial#1",
+      "judge_note": "2 pass(es): access_control#2, adversarial#1. Condition: PositionManager holds a nonzero native or ERC-20 balance reachable by SWEEP. modifyLiquiditiesWithoutUnlock is externally callable without a PoolManager authorization check, and its dispatcher permits SWEEP to the caller. Any residual manager balance can consequently be taken by an arbitrary caller.",
+      "poc": null
+    },
+    {
+      "title": "Unauthenticated permissioned claim action can drain claims held by the manager",
+      "severity": "medium",
+      "location": "hooks/permissionedPools/PermissionedPositionManager.sol:292-304",
+      "description": "The PermissionedPositionManager action dispatcher exposes UNWIND_WITH_FALLBACK through the public modifyLiquidities action interpreter. Unlike withdrawClaim, this branch does not verify that the caller owns the ERC-6909 claim or is an authorized operator, and it accepts an arbitrary recipient: it calls poolManager.burn(address(this), currency.toId(), amount) followed by poolManager.take(currency, to, amount). Any ERC-6909 claims held by the PositionManager contract can therefore be transferred to an attacker. The same dispatcher also exposes MINT_6909 at lines 293-297, allowing a user to leave liquidity-withdrawal claims parked on the manager; _deliverCurrency subsequently reads the manager's entire claim balance at lines 113-120 rather than only the claims generated by the current unwind.",
+      "impact": "Any claim balance held by the PermissionedPositionManager can be stolen by an arbitrary caller. Claims accidentally or intentionally created with MINT_6909 can also become inaccessible to the originating LP and may be misallocated to a later unwind recipient.",
+      "exploit_steps": [
+        "Cause the PermissionedPositionManager to hold an ERC-6909 claim, for example by owning a position, decreasing its liquidity, and submitting a plan containing DECREASE_LIQUIDITY followed by MINT_6909; MINT_6909 mints the positive delta to address(this).",
+        "As an unrelated attacker, call PermissionedPositionManager.modifyLiquidities with one action byte equal to Actions.UNWIND_WITH_FALLBACK (0x19).",
+        "Encode the action parameters as the claimed currency, the attacker's address, and an amount up to poolManager.balanceOf(address(permissionedPositionManager), currency.toId()).",
+        "The dispatcher burns the manager-held claim and takes the underlying currency directly to the attacker without checking claim ownership or authorization."
+      ],
+      "lens": "external_calls#2",
+      "judge_note": "1 pass(es): external_calls#2. Condition: PermissionedPositionManager holds a nonzero ERC-6909 claim for the selected currency. UNWIND_WITH_FALLBACK burns claims owned by the manager and sends the underlying to an arbitrary recipient without checking the caller. A caller can therefore drain any claim balance parked on the manager.",
+      "poc": null
+    },
+    {
+      "title": "Permissionless pool initialization allows permanent initial-price front-running",
+      "severity": "medium",
+      "location": "base/PoolInitializer_v4.sol:13-18",
+      "description": "initializePool() is callable by anyone and directly forwards the caller-supplied sqrtPriceX96 to PoolManager.initialize(). If initialization fails because another transaction initialized the pool first, the function catches the failure and returns type(int24).max instead of reverting. This is specifically usable inside multicall: a victim's initializePool followed by mint action can continue against the attacker-selected initial price.",
+      "impact": "An attacker can front-run a not-yet-initialized pool and permanently choose its starting price. A victim's atomic create-and-mint transaction can then mint at an attacker-selected price, exceed its intended token composition bounds and revert, or execute with materially adverse asset proportions. The attacker can repeatedly grief pool creators until they adjust their transaction.",
+      "exploit_steps": [
+        "Identify a pool key for which PoolManager.getSlot0(poolId) is uninitialized.",
+        "Before the legitimate creator's initializePool-plus-mint transaction is mined, submit initializePool(poolKey, attackerChosenSqrtPriceX96).",
+        "PoolManager initializes the pool at the attacker's price.",
+        "The victim's transaction reaches initializePool(); PoolManager.initialize() reverts because the pool already exists, but PoolInitializer_v4 catches the revert and returns type(int24).max.",
+        "The remaining multicall mint actions execute against the attacker-selected pool price, causing adverse token amounts or a denial of the intended mint."
+      ],
+      "lens": "adversarial#2",
+      "judge_note": "1 pass(es): adversarial#2. Condition: The pool is uninitialized and a victim submits an initialize-plus-mint flow based on an assumed initial price. Anyone can initialize the pool first at an arbitrary price, while the victim's initializer catches the failure and continues. The subsequent mint can then execute at an attacker-selected composition or revert due to the victim's bounds.",
+      "poc": null
+    },
+    {
+      "title": "PositionManager accepts a zero WETH9 address and burns user ETH during WRAP",
+      "severity": "low",
+      "location": "base/NativeWrapper.sol:17-19; PositionManager.sol:275-279",
+      "description": "NativeWrapper accepts any WETH9 address, including address(0), without validating that it contains contract code. Unlike MarginRouter, PositionManager's WRAP action does not call a WETH9-support check before invoking `_wrap`. With WETH9 set to address(0), `_wrap` executes `WETH9.deposit{value: amount}()` against an account with no code. The call succeeds while transferring the ETH value to the zero address, and the PositionManager receives no WETH.",
+      "impact": "On a PositionManager deployment configured with a zero or invalid WETH9 address, users invoking the payable WRAP action permanently lose the ETH supplied to the action. The transaction can succeed without producing wrapped tokens.",
+      "exploit_steps": [
+        "Deploy PositionManager with `IWETH9(address(0))` or another non-contract address as `_weth9`.",
+        "Call `modifyLiquidities` with nonzero `msg.value` and an action sequence containing `Actions.WRAP`.",
+        "Use a WRAP parameter amount equal to the supplied ETH.",
+        "PositionManager calls `_wrap`, which calls `deposit` on the invalid WETH9 address and transfers the ETH away without minting WETH.",
+        "The call completes without a WETH balance being created, leaving the supplied ETH irrecoverable."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "1 pass(es): admin_config#2. Condition: Deployment sets WETH9 to address(0) or another nonfunctional address and a user invokes WRAP with ETH. PositionManager's WRAP path does not validate WETH9 before calling deposit. With a zero or invalid target, the call can succeed while the supplied ETH is transferred away without producing wrapped tokens.",
+      "poc": null
+    },
+    {
+      "title": "Unbounded unsubscribe gas configuration can permanently brick subscribed positions",
+      "severity": "low",
+      "location": "base/Notifier.sol:22-24 and base/Notifier.sol:67-81",
+      "description": "The constructor stores `_unsubscribeGasLimit` without an upper-bound or feasibility check. `_unsubscribe` reverts whenever `gasleft() < unsubscribeGasLimit` before attempting the unsubscribe callback. If the configured value exceeds the maximum gas available in a transaction, every unsubscribe attempt permanently reverts. A malicious subscriber can additionally revert modification and burn callbacks, leaving no usable exit path.",
+      "impact": "A misconfigured PositionManager can permanently prevent holders from unsubscribing positions. If a subscribed contract reverts `notifyModifyLiquidity` and `notifyBurn`, the associated liquidity position cannot be modified or burned, stranding its underlying liquidity.",
+      "exploit_steps": [
+        "Deploy PositionManager with `unsubscribeGasLimit` set above the maximum practical transaction gas, such as `type(uint256).max`.",
+        "Mint a liquidity-position NFT and subscribe it to a contract whose `notifySubscribe` succeeds but whose `notifyModifyLiquidity` and `notifyBurn` callbacks revert.",
+        "Attempt to call `unsubscribe`; `_unsubscribe` always sees `gasleft() < unsubscribeGasLimit` and reverts with `GasLimitTooLow`.",
+        "Attempt to decrease or burn the position; the subscriber callback reverts those operations as well.",
+        "The position remains subscribed and its liquidity cannot be exited through the PositionManager."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "1 pass(es): admin_config#2. Condition: The manager is deployed with an unsubscribeGasLimit that cannot be met, especially when subscribed callbacks are present. The constructor accepts an infeasible gas limit, while _unsubscribe reverts before the callback when gasleft is below that limit. Such a configuration can prevent unsubscribe, and subscriber callbacks can then block modification or burning.",
+      "poc": null
+    },
+    {
+      "title": "MarginAccountFactory accepts non-contract implementations and deploys unusable accounts",
+      "severity": "low",
+      "location": "MarginAccountFactory.sol:35-40 and 60-64",
+      "description": "The factory validates only that `accountImplementation_ != address(0)` and never checks `accountImplementation_.code.length`. A nonzero EOA or otherwise invalid address can therefore be used as the clone implementation. Clones deployed against an EOA delegate calls to an address with no code, returning empty data instead of executing MarginAccount logic.",
+      "impact": "A router deployed with a non-contract implementation cannot operate its MarginAccounts: account primitives revert during return-data decoding or otherwise perform no account logic. Any tokens sent directly to the resulting clone addresses have no functional owner or sweep path and can be permanently locked.",
+      "exploit_steps": [
+        "Deploy MarginRouter with a nonzero EOA address as `accountImplementation_`.",
+        "Call `createAccount(owner, subId)` to deploy the deterministic clone; the factory accepts the configuration.",
+        "Call `addCollateral`, `increasePosition`, or another account primitive for that account; the clone delegates to the EOA and returns no valid function result, causing the operation to revert or fail.",
+        "Transfer ERC-20 tokens directly to the predicted clone address.",
+        "Because the clone has no functioning MarginAccount implementation, no owner or manager operation can sweep or recover those tokens."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "1 pass(es): admin_config#2. Condition: A trusted deployment supplies a non-contract, nonzero account implementation. The factory checks only for address(0), so clones can delegate to an EOA or other code-less address. Those accounts are unusable and funds sent to them may be irrecoverable.",
+      "poc": null
+    },
+    {
+      "title": "ImmutableState accepts a zero PoolManager and silently deploys unusable routers",
+      "severity": "low",
+      "location": "base/ImmutableState.sol:22-24",
+      "description": "The ImmutableState constructor stores `_poolManager` without checking for address(0) or contract code. SafeCallback subsequently requires `msg.sender == address(poolManager)`, which is impossible when the configured address is zero, and all unlock entry points call the zero address as if it were the PoolManager.",
+      "impact": "PositionManager deployments cannot execute liquidity actions, and MarginRouter deployments cannot execute leveraged increase/decrease or arbitrary unlock plans when configured with a zero PoolManager. The deployment succeeds despite the protocol's core execution paths being permanently unusable.",
+      "exploit_steps": [
+        "Deploy PositionManager or MarginRouter with `IPoolManager(address(0))`.",
+        "Call a core operation such as `modifyLiquidities` on PositionManager or `increasePosition` on MarginRouter.",
+        "The contract attempts to call `unlock` on address(0), which has no implementation and produces no valid return data.",
+        "The operation reverts, while `unlockCallback` can never be reached because `onlyPoolManager` would require a call from address(0).",
+        "All future PoolManager-dependent operations remain unavailable because the address is immutable."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "1 pass(es): admin_config#2. Condition: A trusted deployment supplies a zero or nonfunctional PoolManager address. ImmutableState accepts the address without validating code or nonzero status, allowing deployments whose unlock and callback paths cannot operate.",
+      "poc": null
+    },
+    {
+      "title": "Exact-input quotes mis-handle amounts above int128.max",
+      "severity": "low",
+      "location": "lens/V4Quoter.sol:103-105 and lens/V4Quoter.sol:114-115",
+      "description": "The exact-input quote paths convert the caller-supplied `uint128 exactAmount` to `int128` before converting it to `int256`: `-int256(int128(amountIn))` and `-int256(int128(params.exactAmount))`. Values above `type(int128).max` wrap during the signed downcast. For example, `uint128.max` becomes `int128(-1)`, and applying the unary minus produces a positive amount specification of 1, changing the simulated swap from exact-input to exact-output.",
+      "impact": "The quoter returns a result for a different trade than the one requested. A route builder or integration using the quote can set slippage limits and funding amounts based on a fabricated quote, potentially causing a large exact-input trade to execute with an invalid minimum-output bound or causing the trade to fail unexpectedly.",
+      "exploit_steps": [
+        "Call `quoteExactInputSingle` or `quoteExactInput` with `exactAmount = type(uint128).max` or any value greater than `type(int128).max`.",
+        "The quoter casts the value to `int128`, wrapping it into a negative signed number.",
+        "The unary negation converts the wrapped value into a positive `amountSpecified`, so PoolManager simulates an exact-output swap rather than the requested exact-input swap.",
+        "The quoter catches the simulated revert and returns the resulting quote as if it corresponded to the original large exact-input amount."
+      ],
+      "lens": "adversarial#2, edge_case_boundary#1",
+      "judge_note": "2 pass(es): adversarial#2, edge_case_boundary#1. Condition: The quoter receives an exact amount greater than type(int128).max. The exact-input quote paths downcast uint128 amounts to int128 before negation, so large values can become positive exact-output specifications. This produces an invalid quote, but the required amount is an extreme boundary condition.",
+      "poc": null
+    }
+  ],
+  "rejected": [
+    {
+      "finding": {
+        "title": "Per-hop price bounds ignore token decimal differences",
+        "severity": "medium",
+        "location": "V4Router.sol:96-100, V4Router.sol:124-127, V4Router.sol:152-156, V4Router.sol:190-193",
+        "description": "All per-hop price checks calculate `amountOut * 1e36 / amountIn` directly from raw token amounts without normalizing for the input and output token decimals. Consequently, the same economic exchange rate produces different `priceX36` values depending on decimal configuration. For example, exchanging an 18-decimal token for a 6-decimal token at a real 1:1 rate produces a raw ratio of 1e-12 and a checked value of 1e24, not 1e36. The bound is therefore not an asset-unit-independent price/ratio as its API semantics imply.",
+        "impact": "Callers that derive `minHopPriceX36` from human-denominated prices can have valid swaps rejected at the boundary, or can set bounds that are incorrectly permissive by powers of ten and allow materially worse execution than intended. The error is especially severe when the output side has fewer decimals, where the raw integer ratio introduces a large minimum-price/precision wall.",
+        "exploit_steps": [
+          "Use a pool whose input token has 18 decimals and output token has 6 decimals.",
+          "Build a swap with a real economic rate of 1 output token per input token and set `minHopPriceX36` to the natural 1e36-scaled rate.",
+          "Execute the swap through `SWAP_EXACT_IN_SINGLE`, `SWAP_EXACT_IN`, `SWAP_EXACT_OUT_SINGLE`, or `SWAP_EXACT_OUT`.",
+          "The router computes the raw rate as approximately 1e24 and rejects the swap, despite the real rate meeting the supplied bound; alternatively, a bound derived with the opposite unit convention permits execution at a rate substantially below the user's intended minimum."
+        ],
+        "lens": "edge_case_boundary#1",
+        "judge_note": "",
+        "poc": null
+      },
+      "members": [
+        23
+      ],
+      "reason": "The router and interface explicitly define minHopPriceX36 as amountOut multiplied by 1e36 and divided by raw amountIn. Decimal normalization is not part of this API, so callers using human-unit prices are supplying incompatible bounds rather than exposing a code contradiction."
+    }
+  ],
+  "raw_findings": [
+    {
+      "title": "Unowned router residual balances can be stolen by the next caller",
+      "severity": "high",
+      "location": "MarginRouter.sol:366-374, MarginRouter.sol:788-796",
+      "description": "The arbitrary `execute` path does not enforce that the router's token balances are zero after a plan, nor does it associate residual balances with the caller that created them. The `SWEEP` action can subsequently transfer the router's entire balance of any currency to the current caller: `_sweep` reads `currency.balanceOfSelf()` and transfers it to `_mapRecipient(to)`, while `_mapRecipient(address(1))` resolves to the current authenticated caller. Consequently, balances intentionally or accidentally left by one user become permissionlessly claimable by another user.",
+      "impact": "Any ERC-20 or native-wrapped token left on `MarginRouter` can be directly stolen by the next caller. This includes funds left by an incomplete arbitrary plan, unsolicited transfers, or a plan that wraps native value without subsequently sweeping or consuming it.",
+      "exploit_steps": [
+        "Assume the router has a configured WETH9.",
+        "A victim calls `MarginRouter.execute` with `msg.value = 1 ether` and an unlock plan containing only `Actions.WRAP` with amount `1 ether`. The plan succeeds and leaves 1 WETH held by the router because no action enforces or performs a final sweep.",
+        "An attacker calls `MarginRouter.execute` with an unlock plan containing `Actions.SWEEP`, encoding `Currency.wrap(WETH9)` and recipient `ActionConstants.MSG_SENDER` (`address(1)`).",
+        "The router resolves the sentinel to the attacker's address and transfers its entire WETH balance to the attacker."
+      ],
+      "lens": "accounting#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Full close is unusable when debt remains after collateral exhaustion",
+      "severity": "medium",
+      "location": "MarginRouter.sol:_closePosition (148-170) and _withdrawCollateral (654-658)",
+      "description": "The full-close path passes `collateralBefore` as the withdrawal amount. When a venue-side liquidation or bad-debt state leaves `debt > 0` and `collateralBefore == 0`, this encodes amount zero. However, zero is also `ActionConstants.OPEN_DELTA`; `_withdrawCollateral` interprets it as `_getFullDebt(market.collateral)` rather than as an explicit zero withdrawal. If the swap consumes any collateral, the router then asks the lending account to withdraw that amount despite having zero collateral, causing the close to revert. If the swap consumes none, the adapter still receives a zero withdrawal, which is rejected by lending venues. Thus the advertised full-close lifecycle cannot complete for debt-bearing, collateral-exhausted positions.",
+      "impact": "A position with residual debt and no collateral cannot be closed through `decreasePosition`, leaving the debt outstanding and preventing the normal exit path. The owner must use the separate `execute` or direct account escape hatch to repay the debt before the position can be closed, and the position remains exposed to further interest or liquidation in the meantime.",
+      "exploit_steps": [
+        "Open a leveraged lending position through `increasePosition`.",
+        "Cause or wait for a reachable venue-side liquidation/bad-debt state that removes all collateral while leaving some debt outstanding.",
+        "Call `decreasePosition` with `debtToRepay == type(uint256).max` and a nonzero `maxCollateralIn`.",
+        "The router observes `debt > 0` and `collateralBefore == 0`, then encodes `ACCOUNT_WITHDRAW_COLLATERAL` with amount zero.",
+        "During dispatch, `_withdrawCollateral` treats that zero as `OPEN_DELTA` and resolves it to the router's collateral debt; the account has no collateral to withdraw, so the lending call or the surrounding plan reverts.",
+        "The full close cannot complete until the owner repays through another lifecycle path."
+      ],
+      "lens": "lifecycle#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Deprecated delta-based liquidity paths lack minimum-liquidity protection",
+      "severity": "medium",
+      "location": "PositionManager.sol:_increaseFromDeltas and PositionManager.sol:_mintFromDeltas",
+      "description": "Both delta-based creation paths derive the minted liquidity from the PoolManager's current price and the full positive currency credits, then only call `validateMaxIn` on the resulting token deltas. They never enforce a minimum liquidity amount or otherwise compare the created position against the user's expected liquidity. The code itself labels both paths as vulnerable to sandwich attacks, but the actions remain publicly dispatchable through `_handleAction`.",
+      "impact": "A user can deposit the requested token amounts while receiving materially less liquidity than expected if the pool price is moved before inclusion. A sandwich attacker can manipulate the price for the mint/increase, cause the transaction to accept the lower-liquidity position, and reverse the price afterward, extracting value from the LP.",
+      "exploit_steps": [
+        "The user builds a `MINT_POSITION_FROM_DELTAS` or `INCREASE_LIQUIDITY_FROM_DELTAS` action with token credits settled to the PositionManager and only amount-max bounds.",
+        "An attacker moves the pool price immediately before the user's transaction so `LiquidityAmounts.getLiquidityForAmounts` computes a substantially smaller liquidity amount for those credits.",
+        "The user's action computes liquidity from the manipulated `sqrtPriceX96`, modifies the position, and passes `validateMaxIn` because the deposited amounts do not exceed the maxima.",
+        "The attacker reverses the price manipulation, leaving the user with fewer LP units than intended for the same deposited assets."
+      ],
+      "lens": "lifecycle#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Permissioned emergency unwind skips the burn lifecycle callback",
+      "severity": "medium",
+      "location": "hooks/permissionedPools/PermissionedPositionManager.sol:76-121",
+      "description": "`unwindPosition` removes the subscriber and calls `BURN_POSITION`, but it never invokes `_removeSubscriberAndNotifyBurn`. The normal `PositionManager._burn` path invokes `notifyBurn` with the owner, position information, liquidity, and accrued fees. The emergency path instead only attempts `notifyUnsubscribe` and then deletes any reattached subscriber before burning, so a subscriber receives no burn notification for the destroyed position.",
+      "impact": "Subscriber contracts that use `notifyBurn` to finalize accounting, release escrow, settle claims, or record the terminal liquidity/fee state retain stale lifecycle state after the NFT and underlying position have been destroyed. This can leave subscriber-managed user funds or accounting permanently locked or inconsistent specifically on the administrator force-close path.",
+      "exploit_steps": [
+        "An LP mints a permissioned position and subscribes it to a subscriber contract whose terminal accounting is performed in `notifyBurn`.",
+        "The permissioned-token administrator calls `unwindPosition` for that NFT, using the emergency path rather than the normal user burn path.",
+        "`unwindPosition` calls `_unsubscribe` and may notify `notifyUnsubscribe`, but then executes `BURN_POSITION`; the dispatcher clears the NFT and liquidity without calling `notifyBurn`.",
+        "The subscriber's burn-dependent cleanup never executes even though the position has irreversibly left the NFT and PoolManager lifecycle, leaving its external state or escrow stale."
+      ],
+      "lens": "lifecycle#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Permissionless sweep drains shared PositionManager balances",
+      "severity": "medium",
+      "location": "PositionManager.sol:172-187, 271-274, 498-502",
+      "description": "The public `modifyLiquidities` and `modifyLiquiditiesWithoutUnlock` entry points dispatch the `Actions.SWEEP` opcode without any NFT ownership, approval, or caller-balance association. `_handleAction` decodes an arbitrary recipient and calls `_sweep`, which transfers the PositionManager's entire balance of the selected currency to that recipient. `modifyLiquiditiesWithoutUnlock` is also externally callable without an `onlyPoolManager` check, so the sweep can be executed directly outside an unlock.",
+      "impact": "Any caller can steal ERC-20 or native currency accidentally sent to the PositionManager or left there by another user's operation. The same inherited issue applies to `PermissionedPositionManager`, whose `_sweep` can transfer held underlying permissioned tokens to an arbitrary caller-selected address.",
+      "exploit_steps": [
+        "Cause or wait for the PositionManager to hold a nonzero balance of an ERC-20 or native currency, for example through a residual balance from a prior operation or a direct token transfer.",
+        "Call `modifyLiquiditiesWithoutUnlock` with one `SWEEP` action and parameters `(currency, attackerAddress)`.",
+        "The action invokes `_sweep(currency, attackerAddress)`, which transfers the PositionManager's full balance of that currency to the attacker without checking ownership or approval."
+      ],
+      "lens": "access_control#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Permissionless execute plans can sweep residual MarginRouter funds from other users",
+      "severity": "medium",
+      "location": "MarginRouter.sol:366-374, 541-545, 788-796",
+      "description": "The public `execute` interpreter exposes `Actions.SWEEP` to every caller. `_handleCoreAction` maps the caller-supplied recipient and invokes `_sweep`, which transfers the router's entire balance of the selected currency without any per-user accounting or authorization. Although the documentation says execute plans should clear residuals, the contract does not enforce that residuals belong to the current caller or that the router is zeroed before another caller can sweep them.",
+      "impact": "A later untrusted caller can take ERC-20 or native currency left on the shared MarginRouter by a previous user's arbitrary execute plan, a malformed route, or another residual-producing path. The attacker can select themselves as the sweep recipient and drain the entire residual balance.",
+      "exploit_steps": [
+        "Have a victim execute a plan that leaves currency `X` on the MarginRouter, such as a route or take action whose output is retained by the router instead of being swept in the same plan.",
+        "Call `MarginRouter.execute` with unlock data containing a single `Actions.SWEEP` action encoded as `(X, attackerAddress)` and a valid deadline.",
+        "During the unlock callback, `_handleCoreAction` calls `_sweep`, which transfers the router's full `X` balance to `attackerAddress` without checking the victim or any ownership record."
+      ],
+      "lens": "access_control#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Delta-based liquidity minting is manipulable because it lacks a minimum-liquidity bound",
+      "severity": "medium",
+      "location": "PositionManager.sol:308-333 and PositionManager.sol:394-415",
+      "description": "The deprecated `_increaseFromDeltas` and `_mintFromDeltas` paths derive the liquidity amount from the PoolManager's current token credits using `LiquidityAmounts.getLiquidityForAmounts(...)`, then only validate `amount0Max` and `amount1Max`. These are upper bounds on token consumption and do not assert a minimum amount of liquidity minted. A trader can therefore manipulate the pool price before the victim's transaction so that the same credited token amounts produce substantially less liquidity, while the maximum-input checks still pass. The source comments explicitly acknowledge that these paths are vulnerable to sandwich attacks and that the max checks do not protect against reduced liquidity.",
+      "impact": "A victim using either public delta-based action can receive materially less liquidity and therefore a smaller fee-earning position than expected despite supplying the intended token credits. An attacker can front-run and back-run the pool price around the victim's transaction to cause this adverse execution.",
+      "exploit_steps": [
+        "The victim constructs a transaction that credits token0/token1 to the PositionManager and invokes `MINT_POSITION_FROM_DELTAS` or `INCREASE_LIQUIDITY_FROM_DELTAS` with only `amount0Max` and `amount1Max` bounds.",
+        "An attacker front-runs the transaction with a swap that moves the pool price close to or beyond one of the victim's tick boundaries.",
+        "During the victim's transaction, `_mintFromDeltas` or `_increaseFromDeltas` reads the manipulated `sqrtPriceX96` and computes liquidity from the current price using `getLiquidityForAmounts`.",
+        "The computed liquidity is limited by the now-unfavorable side of the position and is substantially lower than it would have been at the expected price.",
+        "The position modification succeeds because the resulting principal amounts do not exceed the supplied maximums; no minimum-liquidity or minimum-position-size check rejects the reduced result.",
+        "The attacker back-runs the price toward its original level, leaving the victim with an under-sized liquidity position."
+      ],
+      "lens": "math_precision#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Delta-based liquidity minting has no minimum-liquidity protection",
+      "severity": "medium",
+      "location": "PositionManager.sol:308-333 and PositionManager.sol:394-415",
+      "description": "The deprecated INCREASE_LIQUIDITY_FROM_DELTAS and MINT_POSITION_FROM_DELTAS paths calculate the liquidity amount from the PoolManager's current token credits using LiquidityAmounts.getLiquidityForAmounts(), then modify the position with that computed amount. The only subsequent checks are maximum token-input checks against the resulting liquidity delta. There is no minimum-liquidity or equivalent lower-bound assertion. Consequently, a price change can make one deposited token the limiting side and cause materially less liquidity to be minted while still satisfying both amount0Max and amount1Max bounds.",
+      "impact": "A user can deposit a fixed pair of token amounts and receive substantially less LP liquidity than expected, losing future fees and position value. An attacker can profitably sandwich the transaction by moving the pool price before the delta-based liquidity calculation and reversing the price afterward; the max-input checks do not detect the reduced liquidity.",
+      "exploit_steps": [
+        "The victim builds a modifyLiquidities plan that supplies token credits to the PoolManager and invokes MINT_POSITION_FROM_DELTAS or INCREASE_LIQUIDITY_FROM_DELTAS.",
+        "An attacker front-runs the transaction with a swap that moves the pool price toward one edge of the victim's intended range.",
+        "During the victim transaction, getLiquidityForAmounts() is evaluated at the manipulated sqrtPriceX96 and returns liquidity limited by the less favorable token side.",
+        "The position is minted or increased with that reduced liquidity. The resulting token amounts remain within amount0Max and amount1Max, so validateMaxIn() does not revert.",
+        "The attacker back-runs to restore the pool price, while the victim retains less liquidity and receives fewer future fees than at the original price."
+      ],
+      "lens": "math_precision#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Residual router balances are claimable by subsequent callers",
+      "severity": "medium",
+      "location": "MarginRouter.sol:367-374, MarginRouter.sol:793-796",
+      "description": "The arbitrary `execute` entry point does not enforce that the router's ERC-20 or native-currency balances are zero at the end of a plan. `_sweep` transfers the router's entire balance of a selected currency to an arbitrary mapped recipient, and `execute` is permissionless. Consequently, any value left on the router by a prior plan becomes claimable by the next caller. The code comments acknowledge this behavior but do not enforce the stated net-zero invariant.",
+      "impact": "If an execute plan leaves swap proceeds, PoolManager credits, or other tokens on the router, another caller can transfer those funds to themselves without authorization, causing direct loss to the user whose plan created the residual.",
+      "exploit_steps": [
+        "A user calls `execute` with a plan that generates a positive PoolManager delta, takes the proceeds to `address(this)`, and omits a final `SWEEP` action.",
+        "The router retains the resulting token balance after `execute` returns.",
+        "An attacker calls `execute` with a single `SWEEP` action for that token and recipient `ActionConstants.MSG_SENDER`.",
+        "The router transfers its entire balance of the token to the attacker."
+      ],
+      "lens": "external_calls#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Unauthenticated permissioned claim action can drain claims held by the manager",
+      "severity": "medium",
+      "location": "hooks/permissionedPools/PermissionedPositionManager.sol:292-304",
+      "description": "The PermissionedPositionManager action dispatcher exposes UNWIND_WITH_FALLBACK through the public modifyLiquidities action interpreter. Unlike withdrawClaim, this branch does not verify that the caller owns the ERC-6909 claim or is an authorized operator, and it accepts an arbitrary recipient: it calls poolManager.burn(address(this), currency.toId(), amount) followed by poolManager.take(currency, to, amount). Any ERC-6909 claims held by the PositionManager contract can therefore be transferred to an attacker. The same dispatcher also exposes MINT_6909 at lines 293-297, allowing a user to leave liquidity-withdrawal claims parked on the manager; _deliverCurrency subsequently reads the manager's entire claim balance at lines 113-120 rather than only the claims generated by the current unwind.",
+      "impact": "Any claim balance held by the PermissionedPositionManager can be stolen by an arbitrary caller. Claims accidentally or intentionally created with MINT_6909 can also become inaccessible to the originating LP and may be misallocated to a later unwind recipient.",
+      "exploit_steps": [
+        "Cause the PermissionedPositionManager to hold an ERC-6909 claim, for example by owning a position, decreasing its liquidity, and submitting a plan containing DECREASE_LIQUIDITY followed by MINT_6909; MINT_6909 mints the positive delta to address(this).",
+        "As an unrelated attacker, call PermissionedPositionManager.modifyLiquidities with one action byte equal to Actions.UNWIND_WITH_FALLBACK (0x19).",
+        "Encode the action parameters as the claimed currency, the attacker's address, and an amount up to poolManager.balanceOf(address(permissionedPositionManager), currency.toId()).",
+        "The dispatcher burns the manager-held claim and takes the underlying currency directly to the attacker without checking claim ownership or authorization."
+      ],
+      "lens": "external_calls#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "PositionManager accepts a zero WETH9 address and burns user ETH during WRAP",
+      "severity": "high",
+      "location": "base/NativeWrapper.sol:17-19; PositionManager.sol:275-279",
+      "description": "NativeWrapper accepts any WETH9 address, including address(0), without validating that it contains contract code. Unlike MarginRouter, PositionManager's WRAP action does not call a WETH9-support check before invoking `_wrap`. With WETH9 set to address(0), `_wrap` executes `WETH9.deposit{value: amount}()` against an account with no code. The call succeeds while transferring the ETH value to the zero address, and the PositionManager receives no WETH.",
+      "impact": "On a PositionManager deployment configured with a zero or invalid WETH9 address, users invoking the payable WRAP action permanently lose the ETH supplied to the action. The transaction can succeed without producing wrapped tokens.",
+      "exploit_steps": [
+        "Deploy PositionManager with `IWETH9(address(0))` or another non-contract address as `_weth9`.",
+        "Call `modifyLiquidities` with nonzero `msg.value` and an action sequence containing `Actions.WRAP`.",
+        "Use a WRAP parameter amount equal to the supplied ETH.",
+        "PositionManager calls `_wrap`, which calls `deposit` on the invalid WETH9 address and transfers the ETH away without minting WETH.",
+        "The call completes without a WETH balance being created, leaving the supplied ETH irrecoverable."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Unbounded unsubscribe gas configuration can permanently brick subscribed positions",
+      "severity": "medium",
+      "location": "base/Notifier.sol:22-24 and base/Notifier.sol:67-81",
+      "description": "The constructor stores `_unsubscribeGasLimit` without an upper-bound or feasibility check. `_unsubscribe` reverts whenever `gasleft() < unsubscribeGasLimit` before attempting the unsubscribe callback. If the configured value exceeds the maximum gas available in a transaction, every unsubscribe attempt permanently reverts. A malicious subscriber can additionally revert modification and burn callbacks, leaving no usable exit path.",
+      "impact": "A misconfigured PositionManager can permanently prevent holders from unsubscribing positions. If a subscribed contract reverts `notifyModifyLiquidity` and `notifyBurn`, the associated liquidity position cannot be modified or burned, stranding its underlying liquidity.",
+      "exploit_steps": [
+        "Deploy PositionManager with `unsubscribeGasLimit` set above the maximum practical transaction gas, such as `type(uint256).max`.",
+        "Mint a liquidity-position NFT and subscribe it to a contract whose `notifySubscribe` succeeds but whose `notifyModifyLiquidity` and `notifyBurn` callbacks revert.",
+        "Attempt to call `unsubscribe`; `_unsubscribe` always sees `gasleft() < unsubscribeGasLimit` and reverts with `GasLimitTooLow`.",
+        "Attempt to decrease or burn the position; the subscriber callback reverts those operations as well.",
+        "The position remains subscribed and its liquidity cannot be exited through the PositionManager."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "MarginAccountFactory accepts non-contract implementations and deploys unusable accounts",
+      "severity": "medium",
+      "location": "MarginAccountFactory.sol:35-40 and 60-64",
+      "description": "The factory validates only that `accountImplementation_ != address(0)` and never checks `accountImplementation_.code.length`. A nonzero EOA or otherwise invalid address can therefore be used as the clone implementation. Clones deployed against an EOA delegate calls to an address with no code, returning empty data instead of executing MarginAccount logic.",
+      "impact": "A router deployed with a non-contract implementation cannot operate its MarginAccounts: account primitives revert during return-data decoding or otherwise perform no account logic. Any tokens sent directly to the resulting clone addresses have no functional owner or sweep path and can be permanently locked.",
+      "exploit_steps": [
+        "Deploy MarginRouter with a nonzero EOA address as `accountImplementation_`.",
+        "Call `createAccount(owner, subId)` to deploy the deterministic clone; the factory accepts the configuration.",
+        "Call `addCollateral`, `increasePosition`, or another account primitive for that account; the clone delegates to the EOA and returns no valid function result, causing the operation to revert or fail.",
+        "Transfer ERC-20 tokens directly to the predicted clone address.",
+        "Because the clone has no functioning MarginAccount implementation, no owner or manager operation can sweep or recover those tokens."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "ImmutableState accepts a zero PoolManager and silently deploys unusable routers",
+      "severity": "medium",
+      "location": "base/ImmutableState.sol:22-24",
+      "description": "The ImmutableState constructor stores `_poolManager` without checking for address(0) or contract code. SafeCallback subsequently requires `msg.sender == address(poolManager)`, which is impossible when the configured address is zero, and all unlock entry points call the zero address as if it were the PoolManager.",
+      "impact": "PositionManager deployments cannot execute liquidity actions, and MarginRouter deployments cannot execute leveraged increase/decrease or arbitrary unlock plans when configured with a zero PoolManager. The deployment succeeds despite the protocol's core execution paths being permanently unusable.",
+      "exploit_steps": [
+        "Deploy PositionManager or MarginRouter with `IPoolManager(address(0))`.",
+        "Call a core operation such as `modifyLiquidities` on PositionManager or `increasePosition` on MarginRouter.",
+        "The contract attempts to call `unlock` on address(0), which has no implementation and produces no valid return data.",
+        "The operation reverts, while `unlockCallback` can never be reached because `onlyPoolManager` would require a call from address(0).",
+        "All future PoolManager-dependent operations remain unavailable because the address is immutable."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Deprecated delta-based liquidity actions remain publicly executable without minimum-liquidity protection",
+      "severity": "medium",
+      "location": "PositionManager.sol:202-207, PositionManager.sol:226-237, PositionManager.sol:308-334, PositionManager.sol:394-415",
+      "description": "The action dispatcher still exposes INCREASE_LIQUIDITY_FROM_DELTAS and MINT_POSITION_FROM_DELTAS, even though both implementations derive the liquidity amount from the current PoolManager price and the router's current positive deltas. The only subsequent checks are amount0Max/amount1Max maximum-input checks; there is no minimum liquidity or minimum output bound. Consequently, a price movement between transaction construction and execution can cause the same deposited balances to mint materially less liquidity, while the maximum-input checks still pass.",
+      "impact": "A sandwich attacker can move the pool price immediately before a victim's transaction, causing the victim's delta-based mint or increase to receive substantially less liquidity for the funds supplied. The victim cannot detect this through the supplied parameters because no minimum-liquidity invariant is enforced.",
+      "exploit_steps": [
+        "The victim prepares a MINT_POSITION_FROM_DELTAS or INCREASE_LIQUIDITY_FROM_DELTAS action, funds the PositionManager with token deltas, and submits maximum token-input bounds.",
+        "An attacker front-runs the transaction with a swap or other price-moving action that shifts the pool price toward an unfavorable point for the victim's tick range.",
+        "The victim's action calculates liquidity using the manipulated sqrtPriceX96 at PositionManager.sol:317-325 or 403-412.",
+        "The position is minted or increased using that reduced liquidity, and validateMaxIn only verifies that the consumed amounts do not exceed the caller's maxima.",
+        "The attacker reverses the price movement, leaving the victim with less liquidity than expected for the same deposited funds."
+      ],
+      "lens": "adversarial#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "PositionManager residual balances can be swept by any caller",
+      "severity": "medium",
+      "location": "PositionManager.sol:182-187 and PositionManager.sol:271-274, PositionManager.sol:498-502",
+      "description": "modifyLiquiditiesWithoutUnlock is callable by anyone and only applies isNotLocked; it does not require the PoolManager to be unlocked or otherwise restrict execution to an authorized caller. Its dispatcher supports SWEEP, and _sweep transfers the PositionManager's entire balance of the selected currency to the supplied recipient. Because address(1) is mapped to msgSender, any caller can direct residual native or ERC-20 balances to themselves.",
+      "impact": "Any native currency or ERC-20 tokens left in PositionManager, including excess msg.value or dust from a user's liquidity operation, can be permanently stolen by the next permissionless caller.",
+      "exploit_steps": [
+        "A user calls modifyLiquidities with more native value than the actions consume, or otherwise leaves an ERC-20 balance on PositionManager.",
+        "After the user's transaction completes, an attacker calls modifyLiquiditiesWithoutUnlock with one SWEEP action.",
+        "The attacker encodes the residual currency and recipient address(1).",
+        "The call passes isNotLocked, dispatches SWEEP without needing a PoolManager unlock, maps address(1) to the attacker, and transfers the entire PositionManager balance to the attacker."
+      ],
+      "lens": "adversarial#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "MarginRouter residual balances are permissionlessly claimable by subsequent callers",
+      "severity": "medium",
+      "location": "MarginRouter.sol:367-374, MarginRouter.sol:537-545, MarginRouter.sol:788-796",
+      "description": "The arbitrary execute entry point accepts payable value and arbitrary action plans but does not enforce that the router's balances are zero when the plan finishes. The SWEEP action is available to every subsequent caller and maps address(1) to that caller. Thus, value or token balances left by a prior caller are not attributed to that caller and can be swept by anyone.",
+      "impact": "A caller can lose native currency or ERC-20 tokens accidentally left on the router, including excess msg.value or residual balances from an execute plan. An attacker can take the entire residual balance without owning or approving anything.",
+      "exploit_steps": [
+        "A user sends value to execute or runs an arbitrary plan that leaves native currency or an ERC-20 balance on MarginRouter without a final SWEEP.",
+        "An attacker submits a new execute call with a valid deadline and an action sequence containing only SWEEP for the residual currency.",
+        "The attacker sets the SWEEP recipient to address(1), which _mapRecipient resolves to the attacker's msg.sender.",
+        "The router's _sweep function transfers its entire balance of that currency to the attacker."
+      ],
+      "lens": "adversarial#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Deprecated delta-based liquidity actions can be sandwiched into receiving less liquidity",
+      "severity": "medium",
+      "location": "PositionManager.sol:202-207, PositionManager.sol:226-237, PositionManager.sol:308-334, PositionManager.sol:394-415",
+      "description": "The public action dispatcher still exposes INCREASE_LIQUIDITY_FROM_DELTAS and MINT_POSITION_FROM_DELTAS. Both calculate the minted liquidity from the PoolManager's current price and the router's existing positive deltas via LiquidityAmounts.getLiquidityForAmounts(), then only enforce maximum token inputs. They do not enforce a minimum liquidity amount or otherwise bind the calculation to the user's intended price. The source itself marks both paths as vulnerable to sandwich attacks.",
+      "impact": "An attacker can manipulate the pool price immediately before the victim's transaction so the same credited token amounts calculate to materially less liquidity, including zero in extreme cases. The victim can receive a substantially worse liquidity position while all maximum-input checks still pass.",
+      "exploit_steps": [
+        "The victim constructs an action plan using INCREASE_LIQUIDITY_FROM_DELTAS or MINT_POSITION_FROM_DELTAS and supplies the token deltas expected at the current pool price.",
+        "The attacker front-runs the transaction with a sufficiently large swap or hook-supported price manipulation that changes the pool's sqrt price.",
+        "The victim's action executes and reads the manipulated sqrt price at PositionManager.sol:317-325 or 403-412.",
+        "LiquidityAmounts.getLiquidityForAmounts() computes a lower liquidity amount from the same positive deltas.",
+        "The position is minted or increased with the reduced liquidity, and validateMaxIn() passes because it checks only an upper bound on token input."
+      ],
+      "lens": "adversarial#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Permissionless pool initialization allows permanent initial-price front-running",
+      "severity": "medium",
+      "location": "base/PoolInitializer_v4.sol:13-18",
+      "description": "initializePool() is callable by anyone and directly forwards the caller-supplied sqrtPriceX96 to PoolManager.initialize(). If initialization fails because another transaction initialized the pool first, the function catches the failure and returns type(int24).max instead of reverting. This is specifically usable inside multicall: a victim's initializePool followed by mint action can continue against the attacker-selected initial price.",
+      "impact": "An attacker can front-run a not-yet-initialized pool and permanently choose its starting price. A victim's atomic create-and-mint transaction can then mint at an attacker-selected price, exceed its intended token composition bounds and revert, or execute with materially adverse asset proportions. The attacker can repeatedly grief pool creators until they adjust their transaction.",
+      "exploit_steps": [
+        "Identify a pool key for which PoolManager.getSlot0(poolId) is uninitialized.",
+        "Before the legitimate creator's initializePool-plus-mint transaction is mined, submit initializePool(poolKey, attackerChosenSqrtPriceX96).",
+        "PoolManager initializes the pool at the attacker's price.",
+        "The victim's transaction reaches initializePool(); PoolManager.initialize() reverts because the pool already exists, but PoolInitializer_v4 catches the revert and returns type(int24).max.",
+        "The remaining multicall mint actions execute against the attacker-selected pool price, causing adverse token amounts or a denial of the intended mint."
+      ],
+      "lens": "adversarial#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "V4 quoter misinterprets large exact-input amounts as exact-output swaps",
+      "severity": "medium",
+      "location": "lens/V4Quoter.sol:103-105 and lens/V4Quoter.sol:114-119",
+      "description": "The exact-input quote paths construct amountSpecified using -int256(int128(amountIn)). When amountIn exceeds type(int128).max, the uint128 amount is first reinterpreted as a negative int128 before being negated. The resulting amountSpecified becomes positive (or otherwise wraps), which PoolManager interprets as an exact-output swap rather than the requested exact-input swap.",
+      "impact": "For exact-input amounts above 2^127 - 1, the quoter can return a result for a different swap direction and mode. Integrators using this quote to set route bounds can underprice the required slippage protection, allowing an adversary to sandwich the resulting trade and cause substantial value loss.",
+      "exploit_steps": [
+        "Call quoteExactInputSingle() or quoteExactInput() with exactAmount greater than type(int128).max and within the accepted uint128 range.",
+        "The quoter executes -int256(int128(amountIn)); the int128 conversion wraps the large unsigned amount into a negative signed value.",
+        "The negation produces a positive amountSpecified, so PoolManager.swap() performs an exact-output simulation.",
+        "The quoter extracts the resulting output as though the operation were exact-input and returns the incorrect quote.",
+        "An integrator uses the incorrect quote for amountOutMinimum or other route bounds; an attacker sandwiches the subsequent swap within those weakened bounds."
+      ],
+      "lens": "adversarial#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Public delta-based liquidity actions lack a minimum-liquidity bound",
+      "severity": "medium",
+      "location": "PositionManager.sol:195-207, PositionManager.sol:226-237, PositionManager.sol:308-334, PositionManager.sol:394-415",
+      "description": "The action dispatcher publicly accepts INCREASE_LIQUIDITY_FROM_DELTAS and MINT_POSITION_FROM_DELTAS. Both functions read the current pool price and the PoolManager's existing positive currency credits, derive a liquidity amount from those snapshots, and then modify liquidity. They only apply validateMaxIn/amount0Max/amount1Max checks afterward; there is no minimum-liquidity or minimum-position-size assertion. Consequently, an adversary can move the pool price before the victim transaction so the same credited token amounts produce substantially less liquidity, while the reduced token consumption still satisfies the maximum-input checks. The source explicitly identifies these entry points as vulnerable to sandwich attacks, but they remain reachable through modifyLiquidities.",
+      "impact": "A victim can receive materially less LP liquidity than intended while the transaction succeeds. A sandwich attacker can manipulate the price before the transaction and restore it afterward, extracting value from the victim's under-sized position.",
+      "exploit_steps": [
+        "The victim submits a modifyLiquidities plan using MINT_POSITION_FROM_DELTAS or INCREASE_LIQUIDITY_FROM_DELTAS, with currency credits available in the PoolManager and only amount0Max/amount1Max bounds.",
+        "The attacker front-runs the transaction with swaps that move the pool price toward a range boundary or otherwise make the credited token mix support much less liquidity.",
+        "The victim transaction reads the manipulated sqrtPriceX96 at PositionManager.sol:317 or 403 and computes liquidity from the current credits at PositionManager.sol:320-326 or 406-412.",
+        "The position is modified with the reduced liquidity, and validateMaxIn passes because the action consumes no more than the supplied maximums; no minimum-liquidity check detects the shortfall.",
+        "The attacker back-runs to restore the price and captures the value leaked by the victim receiving a smaller LP position."
+      ],
+      "lens": "temporal_staleness#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Delta-based liquidity actions use a manipulable spot-price snapshot without minimum-liquidity protection",
+      "severity": "medium",
+      "location": "PositionManager.sol:308-334 and PositionManager.sol:394-415 (_increaseFromDeltas and _mintFromDeltas)",
+      "description": "Both deprecated delta-based actions read the current PoolManager price and current positive currency deltas, then calculate a fixed liquidity amount with LiquidityAmounts.getLiquidityForAmounts before modifying the position. The only subsequent slippage validation is validateMaxIn(amount0Max, amount1Max), which checks that the tokens consumed do not exceed the caller's maximums but does not require any minimum liquidity amount. Consequently, a manipulated spot price can cause the same credited token amounts to produce substantially less liquidity while all maximum-input checks still pass.",
+      "impact": "A sandwich attacker can manipulate the pool price before the victim's transaction, causing the victim to mint or increase materially less liquidity than intended. The victim's token inputs remain within the supplied maxima, so the transaction succeeds instead of reverting; the position receives reduced liquidity and the intended liquidity guarantee is broken.",
+      "exploit_steps": [
+        "The victim submits a transaction using MINT_POSITION_FROM_DELTAS or INCREASE_LIQUIDITY_FROM_DELTAS, with token credits available to the PositionManager and amount0Max/amount1Max set to acceptable upper bounds.",
+        "The attacker front-runs the transaction with a swap that moves the pool price to an unfavorable point for the victim's liquidity range.",
+        "During the victim transaction, _mintFromDeltas or _increaseFromDeltas reads the manipulated sqrtPriceX96 and computes liquidity from the credited token amounts at that price.",
+        "The position is modified using the reduced, precomputed liquidity amount.",
+        "validateMaxIn checks only that the principal token deltas do not exceed amount0Max and amount1Max, so the reduced-liquidity result is accepted.",
+        "The attacker back-runs to restore the pool price, leaving the victim with less liquidity than the same token credits would have produced at the intended price."
+      ],
+      "lens": "temporal_staleness#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Per-hop price bounds ignore token decimal differences",
+      "severity": "medium",
+      "location": "V4Router.sol:96-100, V4Router.sol:124-127, V4Router.sol:152-156, V4Router.sol:190-193",
+      "description": "All per-hop price checks calculate `amountOut * 1e36 / amountIn` directly from raw token amounts without normalizing for the input and output token decimals. Consequently, the same economic exchange rate produces different `priceX36` values depending on decimal configuration. For example, exchanging an 18-decimal token for a 6-decimal token at a real 1:1 rate produces a raw ratio of 1e-12 and a checked value of 1e24, not 1e36. The bound is therefore not an asset-unit-independent price/ratio as its API semantics imply.",
+      "impact": "Callers that derive `minHopPriceX36` from human-denominated prices can have valid swaps rejected at the boundary, or can set bounds that are incorrectly permissive by powers of ten and allow materially worse execution than intended. The error is especially severe when the output side has fewer decimals, where the raw integer ratio introduces a large minimum-price/precision wall.",
+      "exploit_steps": [
+        "Use a pool whose input token has 18 decimals and output token has 6 decimals.",
+        "Build a swap with a real economic rate of 1 output token per input token and set `minHopPriceX36` to the natural 1e36-scaled rate.",
+        "Execute the swap through `SWAP_EXACT_IN_SINGLE`, `SWAP_EXACT_IN`, `SWAP_EXACT_OUT_SINGLE`, or `SWAP_EXACT_OUT`.",
+        "The router computes the raw rate as approximately 1e24 and rejects the swap, despite the real rate meeting the supplied bound; alternatively, a bound derived with the opposite unit convention permits execution at a rate substantially below the user's intended minimum."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Exact-input quotes mis-handle amounts above int128.max",
+      "severity": "medium",
+      "location": "lens/V4Quoter.sol:103-105 and lens/V4Quoter.sol:114-115",
+      "description": "The exact-input quote paths convert the caller-supplied `uint128 exactAmount` to `int128` before converting it to `int256`: `-int256(int128(amountIn))` and `-int256(int128(params.exactAmount))`. Values above `type(int128).max` wrap during the signed downcast. For example, `uint128.max` becomes `int128(-1)`, and applying the unary minus produces a positive amount specification of 1, changing the simulated swap from exact-input to exact-output.",
+      "impact": "The quoter returns a result for a different trade than the one requested. A route builder or integration using the quote can set slippage limits and funding amounts based on a fabricated quote, potentially causing a large exact-input trade to execute with an invalid minimum-output bound or causing the trade to fail unexpectedly.",
+      "exploit_steps": [
+        "Call `quoteExactInputSingle` or `quoteExactInput` with `exactAmount = type(uint128).max` or any value greater than `type(int128).max`.",
+        "The quoter casts the value to `int128`, wrapping it into a negative signed number.",
+        "The unary negation converts the wrapped value into a positive `amountSpecified`, so PoolManager simulates an exact-output swap rather than the requested exact-input swap.",
+        "The quoter catches the simulated revert and returns the resulting quote as if it corresponded to the original large exact-input amount."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Full close cannot exit debt-only accounts",
+      "severity": "medium",
+      "location": "MarginRouter.sol:_closePosition and _decreasePlan",
+      "description": "When a position has nonzero debt but zero collateral, _closePosition calls _decreasePlan with collateralBefore == 0. The plan encodes ACCOUNT_WITHDRAW_COLLATERAL with amount 0, but 0 is OPEN_DELTA. During execution, _withdrawCollateral replaces OPEN_DELTA with _getFullDebt(market.collateral), which is the collateral consumed by the swap and therefore nonzero. The account then attempts to withdraw that amount from a lending position whose collateral balance is zero, causing the close to revert. The code's own interface documentation acknowledges that debt against zero collateral cannot be closed through this flow.",
+      "impact": "A debt-only account, which can arise after liquidation or venue-side state changes leaving residual debt, cannot be closed through the advertised decreasePosition full-close path. The user's position remains stuck in the router flow and requires an out-of-band owner escape-hatch or custom execute plan.",
+      "exploit_steps": [
+        "Create a margin account with debt and collateral in a supported lending venue.",
+        "Cause the collateral to be fully removed or liquidated while leaving a nonzero residual debt.",
+        "Call decreasePosition with debtToRepay set to type(uint256).max and a valid nonzero maxCollateralIn.",
+        "Provide a route that sells collateral for enough debt to satisfy ASSERT_ACCOUNT_BALANCE.",
+        "The plan reaches ACCOUNT_WITHDRAW_COLLATERAL with amount OPEN_DELTA because collateralBefore was zero.",
+        "_withdrawCollateral resolves this to the router's nonzero collateral delta and the lending venue reverts because the account has no collateral to withdraw; the entire close transaction fails."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "",
+      "poc": null
+    }
+  ]
+}

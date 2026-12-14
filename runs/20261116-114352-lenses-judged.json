@@ -1,0 +1,725 @@
+{
+  "_meta": {
+    "target": "/home/tigefrake/Documents/Web3/Contests/KannAudits/BitChill-Audit/src",
+    "codebase_chars": 252660,
+    "mode": "lenses-judged",
+    "model": "openai/gpt-5.6-luna"
+  },
+  "findings": [
+    {
+      "title": "Lending withdrawals can overpay when share conversion rounds up",
+      "severity": "medium",
+      "location": "LendingHandler.sol:164-177 and LendingHandler.sol:334-347",
+      "description": "A requested stablecoin amount is converted to receipt shares with `Math.ceilDiv` in `_stablecoinToShares`. The handler then redeems those shares and returns the entire measured stablecoin proceeds, without constraining the proceeds to the requested amount. Meanwhile, DcaManager debits only the requested amount at `DcaManager.sol:748-760`. For exchange rates where the rounded-up share amount is worth more than the request, the excess is paid from the user's principal while the schedule is reduced only by the smaller request. The same issue exists for `withdrawInterest`, where a small positive interest amount can round up to a full share redemption and consume principal-backed shares.",
+      "impact": "Users can split withdrawals or interest withdrawals into many small requests and extract rounding excess from their lending position. The schedule ledger and virtual share balance become under-collateralized because the handler pays more stablecoin than the manager debits.",
+      "exploit_steps": [
+        "Use a lending route whose exchange rate is not an exact integral conversion between stablecoin units and receipt shares.",
+        "Ensure the account has enough booked shares and schedule balance for repeated withdrawals.",
+        "Choose a withdrawal amount `x` such that `ceil(x * exchangeRateDecimals / exchangeRate)` is one or more shares whose rounded-down stablecoin value is greater than `x`.",
+        "Call `withdrawToken` with `x`; the manager reduces the schedule by only `x`, while the handler burns the rounded-up shares and transfers the larger measured redemption amount.",
+        "Repeat with additional small or deliberately chosen amounts while shares remain, extracting the cumulative rounding excess.",
+        "The same sequence can be performed through `withdrawTokenAndInterest` or bulk interest withdrawal when the calculated interest is smaller than the value of the rounded-up share debit."
+      ],
+      "lens": "accounting#1, math_precision#2, adversarial#1, adversarial#2",
+      "judge_note": "4 pass(es): accounting#1, math_precision#2, adversarial#1, adversarial#2. Condition: A lending position uses a share-to-stablecoin conversion where the requested amount is not an exact multiple of the exchange rate. Ceiling conversion burns shares worth more than the requested principal or accrued interest, while the manager debits only the requested amount. This can leave the lending position undercollateralized and shifts the shortfall to remaining claims.",
+      "poc": null
+    },
+    {
+      "title": "Lending batch redemption can overfund a row and redistribute another user's principal",
+      "severity": "medium",
+      "location": "LendingHandler.sol:197-209 and PurchaseRbtc.sol:164-169",
+      "description": "LendingHandler._batchRetrieveStablecoin converts each nominal purchase amount to shares with Math.ceil(amount * scale / exchangeRate). When the buyer has enough shares, it leaves purchaseAmounts[i] unchanged even though redeeming the rounded-up share amount can produce more stablecoin than the nominal amount. PurchaseRbtc then allocates the measured redemption output using the unchanged nominal purchaseAmounts as the denominator. Thus a row's extra redeemed value is distributed to all rows according to nominal amounts rather than according to the value actually redeemed by each buyer.",
+      "impact": "A malicious allowlisted swapper who is also a buyer can include a victim's due lending schedule in the same batch as the attacker's schedule. The victim's row can burn receipt shares worth materially more than its nominal schedule debit, while the attacker receives an outsized share of the resulting rBTC. The victim's lending position loses the excess value and the DCA schedule is reduced only by the nominal amount.",
+      "exploit_steps": [
+        "Use a lending handler whose exchange rate is 3 times its share scale, and configure the token minimum purchase amount to 1 base unit. A corresponding state can arise after lending interest accrues.",
+        "Have a victim hold one receipt share and a due schedule with purchaseAmount = 1 and tokenBalance = 1.",
+        "Have the attacker hold sufficient shares and a due schedule with purchaseAmount = 100 and tokenBalance = 100.",
+        "As an allowlisted swapper, submit one batch containing the victim row and the attacker's row, with zero caller minimum output if necessary.",
+        "For the victim row, _stablecoinToShares(1, 3*scale) returns 1 share, which is not greater than the victim's available shares, so purchaseAmounts[0] remains 1. The protocol redemption nevertheless produces 3 stablecoin units for that row's share.",
+        "The attacker row nominally contributes 100, while the batch actually redeems approximately 105 stablecoin units. PurchaseRbtc allocates output using the nominal denominator 101, giving the attacker 100/101 of the rBTC instead of approximately 102/105 based on actual redeemed value.",
+        "The victim receives only 1/101 of the output despite losing approximately 3 stablecoin units of lending value, and the victim's schedule balance decreases by only 1."
+      ],
+      "lens": "accounting#1, math_precision#2, adversarial#2",
+      "judge_note": "3 pass(es): accounting#1, math_precision#2, adversarial#2. Condition: A lending batch has multiple rows and share rounding causes a row's redeemed value to exceed its nominal purchase amount. The handler burns rounded-up shares but leaves nominal purchase amounts unchanged when users have sufficient shares. PurchaseRbtc then allocates output and fees using nominal weights, redistributing rounding surplus between rows.",
+      "poc": null
+    },
+    {
+      "title": "MoC purchase handlers never approve the MoC proxy to pull stablecoins",
+      "severity": "medium",
+      "location": "PurchaseMoc.sol:43-53",
+      "description": "The MoC purchase path calls `i_mocProxy.redeemFreeDoc(stablecoinAmount)` but never transfers stablecoins to the proxy and never approves `i_mocProxy` to spend `i_stablecoin`. Standard MoC proxy redemption pulls DOC from `msg.sender` using `transferFrom`; here `msg.sender` is the handler, while the only approvals configured by lending handlers are to their lending spender and Uniswap handlers approve only the swap router.",
+      "impact": "Every MoC-backed route (`IdleDocHandlerMoc`, `LayerBankDocHandlerMoc`, `SovrynDocHandlerMoc`, and `TropykusDocHandlerMoc`) cannot execute purchases: `redeemFreeDoc` reverts for insufficient allowance or otherwise cannot consume the handler's DOC, so DCA purchases on all MoC routes are unavailable. Deposited principal remains withdrawable, but the core purchase functionality is broken.",
+      "exploit_steps": [
+        "Deploy or register any handler inheriting `PurchaseMoc` with a standard MoC proxy and fund a schedule with DOC.",
+        "Wait until the schedule is eligible and have an allowlisted swapper call `DcaManager.batchBuyRbtc` for that schedule.",
+        "The manager debits the schedule and invokes the handler's `batchBuyRbtc`; the handler calls `_purchaseRbtc`, which invokes `redeemFreeDoc` without any DOC approval for the MoC proxy.",
+        "The MoC proxy attempts to pull DOC from the handler and reverts because the allowance is zero, causing every MoC purchase to fail."
+      ],
+      "lens": "accounting#2, edge_case_boundary#1",
+      "judge_note": "2 pass(es): accounting#2, edge_case_boundary#1. Condition: The deployed MoC proxy implements redeemFreeDoc by pulling DOC from msg.sender with transferFrom. PurchaseMoc calls redeemFreeDoc without approving or transferring stablecoins to the proxy, while the handler's existing approvals target only the lending spender or swap router. Under the standard MoC pull flow, all MoC purchase routes revert.",
+      "poc": null
+    },
+    {
+      "title": "Allowlisted swapper can permanently lock all user exits without executing a purchase",
+      "severity": "medium",
+      "location": "DcaManager.sol:370-380",
+      "description": "activateProtectedPurchaseWindow() only checks that the previous window expired and then sets s_userMutationsAllowedFromBlock to block.number + 5. It does not require the swapper to submit a purchase batch, nor does it bind the window to a specific batch or schedule. The guarded user operations therefore remain unavailable for the entire window even when no purchase is performed.",
+      "impact": "A malicious or compromised allowlisted swapper can repeatedly activate the global window every fifth block. By submitting the activation transaction first in each eligible block, it can keep amount/period edits, pause changes, schedule deletion, principal withdrawals, interest withdrawals, and lending-share withdrawals permanently unavailable for every user. Existing principal cannot be exited through the normal withdrawal or deletion paths while the attack continues.",
+      "exploit_steps": [
+        "Obtain or compromise an address that OperationsAdmin recognizes as a swapper.",
+        "Call DcaManager.activateProtectedPurchaseWindow() in block N and do not submit any purchase.",
+        "During blocks N through N+4, any user's guarded mutation reverts because block.number is below s_userMutationsAllowedFromBlock.",
+        "In block N+5, submit another activateProtectedPurchaseWindow() transaction before users' transactions. The new allowed block becomes N+10.",
+        "Repeat the activation every five blocks, keeping all guarded user exits unavailable indefinitely."
+      ],
+      "lens": "external_calls#1, adversarial#2",
+      "judge_note": "2 pass(es): external_calls#1, adversarial#2. Condition: A malicious or compromised allowlisted swapper can submit activation transactions at each window expiry. Window activation is independent of purchase execution and uses one global lock, allowing a swapper to refresh it every five blocks. This can indefinitely block users from withdrawing or mutating schedules.",
+      "poc": null
+    },
+    {
+      "title": "Allowlisted swappers can bypass the caller slippage bound",
+      "severity": "medium",
+      "location": "DcaManager.sol:521-542; PurchaseRbtc.sol:55-65",
+      "description": "The swapper supplies both `minRbtcOut` and `quotedStablecoinIn`, and the handler rescales the minimum as `minRbtcOut * totalStablecoinRetrieved / quotedStablecoinIn` without validating that `quotedStablecoinIn` represents the actual batch input. A swapper can set `minRbtcOut` to zero, which explicitly disables the caller minimum, or inflate `quotedStablecoinIn` to reduce a nonzero minimum arbitrarily. `PurchaseMoc._purchaseRbtc` does not enforce any independent venue floor, so the weakened value is the only protection before the batch is accepted.",
+      "impact": "A compromised or self-dealing allowlisted swapper can execute due schedules through a MoC handler at an arbitrarily poor redemption rate, while still satisfying the contract's weakened minimum. Users' schedules are debited before the handler call and their rBTC allocation is based on the poor measured output.",
+      "exploit_steps": [
+        "Obtain or compromise an address on the OperationsAdmin swapper allowlist.",
+        "Identify due schedules using a `PurchaseMoc` handler.",
+        "Submit `batchBuyRbtc` for those schedules with `minRbtcOut = 0`, or provide a very large `quotedStablecoinIn` relative to the actual retrieved input.",
+        "DcaManager debits every schedule and the handler retrieves the full stablecoin amount.",
+        "MoC redeems the stablecoin at the available venue rate; any nonzero output is accepted because the effective caller minimum was disabled or reduced to a negligible value.",
+        "The resulting poor rBTC amount is credited to users and the fee collector."
+      ],
+      "lens": "adversarial#1",
+      "judge_note": "1 pass(es): adversarial#1. Condition: A malicious or compromised allowlisted swapper executes a MoC batch and sets minRbtcOut to zero or inflates quotedStablecoinIn. The manager scales the caller minimum using unvalidated quoted input, and the MoC handler supplies no independent venue floor. The swapper can therefore execute scheduled purchases at an arbitrarily poor measured redemption rate.",
+      "poc": null
+    },
+    {
+      "title": "Zero valid oracle price causes a division-by-zero denial of service",
+      "severity": "low",
+      "location": "PurchaseUniswap.sol:270-279 (_getAmountOutLowerBound)",
+      "description": "The function checks only `isValid` and then divides by `currentPrice`: `minimumRbtcAmount = (stablecoinAmount * i_stablecoinToUsdScale * s_amountOutMinimumPercent) / currentPrice;`. A price of zero marked valid is not rejected, so every Uniswap purchase reverts with a division-by-zero panic.",
+      "impact": "All purchases through the affected Uniswap handler become unavailable while the oracle reports `(0, true, ...)`. Existing users cannot execute DCA purchases and any multi-handler purchase containing the route reverts. Recovery requires governance to replace or correct the oracle.",
+      "exploit_steps": [
+        "Configure or cause the handler's oracle to return `currentPrice = 0` and `isValid = true`.",
+        "An authorized swapper submits a non-empty batch for the affected handler.",
+        "PurchaseUniswap calls `_getAmountOutLowerBound`.",
+        "The division by `currentPrice` reverts before the swap, so the batch cannot execute."
+      ],
+      "lens": "math_precision#2, external_calls#1, external_calls#2, edge_case_boundary#2",
+      "judge_note": "4 pass(es): math_precision#2, external_calls#1, external_calls#2, edge_case_boundary#2. Condition: The configured oracle returns a price of zero while reporting isValid=true. _getAmountOutLowerBound divides by the oracle price without rejecting zero, so every Uniswap purchase reverts. This depends on an external oracle returning the malformed zero-valid response.",
+      "poc": null
+    },
+    {
+      "title": "Fee-on-transfer withdrawals debit the full amount while paying less",
+      "severity": "low",
+      "location": "TokenHandler.sol:80-84 and DcaManager.sol:748-760",
+      "description": "`TokenHandler._withdrawToken` calls `safeTransfer(user, withdrawalAmount)` but does not verify how many tokens the recipient actually receives. It only measures the handler's balance decrease. `DcaManager._withdrawToken` always reduces the schedule balance by the requested `withdrawalAmount` and ignores the handler's measured return value. A token that applies a transfer fee when the handler sends to a user can therefore make the user receive less than the amount by which their schedule was debited. The deposit path checks an exact balance increase, but there is no equivalent recipient-side withdrawal check.",
+      "impact": "Users can lose withdrawal value on a fee-on-transfer or other non-standard stablecoin: their schedule liability is reduced by the full requested amount while their wallet receives only the post-fee amount. Depending on the token's fee mechanics, the handler can also lose more than the schedule debit, reducing backing for other users.",
+      "exploit_steps": [
+        "Governance assigns a stablecoin whose `transfer` succeeds but charges a fee when the handler transfers tokens to an externally owned account; the token does not charge the handler when receiving deposits.",
+        "A user creates and funds a schedule through `createDcaSchedule`, which succeeds because the handler receives the exact requested deposit.",
+        "The user calls `withdrawToken` for amount X.",
+        "`DcaManager` reduces the schedule balance by X before calling the handler.",
+        "`TokenHandler` invokes `safeTransfer(user, X)`, but the user receives less than X because of the token fee; the manager does not restore the shortfall."
+      ],
+      "lens": "external_calls#1",
+      "judge_note": "1 pass(es): external_calls#1. Condition: A nonstandard token accepts deposits without an exact-receipt failure but charges a fee on handler-to-user transfers. TokenHandler measures only the handler's balance decrease, and DcaManager debits the requested amount, so the recipient can receive less than the schedule debit. Standard fee-on-transfer tokens generally fail the deposit exact-delta check, making this dependent on unusual token behavior.",
+      "poc": null
+    },
+    {
+      "title": "Oracle setter accepts non-contract addresses and can halt live Uniswap purchases",
+      "severity": "low",
+      "location": "PurchaseUniswap.sol:178-185",
+      "description": "setMocOracle checks only for the zero address and does not require contract code or validate the oracle interface. Purchase execution unconditionally calls s_mocOracle.getPriceInfo() in _getAmountOutLowerBound.",
+      "impact": "Setting the oracle to a non-contract address such as address(1) causes every purchase through the handler to revert during return-data decoding. Existing stablecoin positions cannot execute their scheduled purchases until governance restores a valid oracle.",
+      "exploit_steps": [
+        "The handler owner calls setMocOracle(address(1)).",
+        "An allowlisted swapper submits a valid batch purchase.",
+        "PurchaseUniswap._getAmountOutLowerBound calls getPriceInfo() on address(1), which returns no ABI-encoded data.",
+        "The call reverts while decoding the oracle response, so all Uniswap purchases through that handler fail."
+      ],
+      "lens": "admin_config#1, admin_config#2",
+      "judge_note": "2 pass(es): admin_config#1, admin_config#2. Condition: The owner sets the oracle to an EOA or incompatible contract. setMocOracle checks only for the zero address, while purchases unconditionally ABI-decode getPriceInfo(). Such a trusted-admin misconfiguration disables Uniswap purchases until corrected.",
+      "poc": null
+    },
+    {
+      "title": "Fee collector changes can permanently strand accumulated rBTC fees",
+      "severity": "low",
+      "location": "PurchaseFees.sol:setFeeCollector; PurchaseRbtc.sol:_creditFee and _withdrawRbtcChecksEffects",
+      "description": "setFeeCollector accepts any nonzero address, including a burn address or a contract that rejects native rBTC. Fees from later purchases are booked under the current collector by _creditFee, but accumulated balances are keyed permanently by the original collector address. Changing the collector again does not migrate prior credits, and withdrawals always pay the exact credited address through a native call. There is no owner rescue or migration path for a collector whose address cannot receive or control rBTC.",
+      "impact": "Protocol fee rBTC can be irrecoverably burned or locked. A rejecting collector contract cannot withdraw its recorded balance, and a burn address has no private key with which to initiate the manager-mediated withdrawal.",
+      "exploit_steps": [
+        "The handler owner calls setFeeCollector with a nonzero burn address or a contract whose receive/fallback function rejects native rBTC.",
+        "A purchase executes with a nonzero calculated fee, causing _creditFee to record the fee under that collector address.",
+        "The collector attempts to withdraw through DcaManager.withdrawAllAccumulatedRbtc, or the burn address cannot call at all.",
+        "The native payment in _withdrawRbtc fails or cannot be initiated, while changing the fee collector only directs future fees elsewhere and leaves the old credit stranded."
+      ],
+      "lens": "admin_config#1, admin_config#2",
+      "judge_note": "2 pass(es): admin_config#1, admin_config#2. Condition: The owner changes the fee collector to an address that cannot call the manager or receive native rBTC. Fee balances remain keyed to the original collector and are not migrated when the collector changes. A burn address or non-claimable/rejecting contract can therefore permanently strand fees.",
+      "poc": null
+    },
+    {
+      "title": "Token purchase minimum can exceed the schedule's representable range",
+      "severity": "low",
+      "location": "DcaManager.sol:418-423",
+      "description": "setTokenMinPurchaseAmount accepts any nonzero uint256, even values greater than uint96.max. Schedule purchase amounts are first cast to uint96 in createDcaSchedule and updatePurchaseAmount, so no representable purchase amount can satisfy a configured minimum above uint96.max.",
+      "impact": "A mistaken or compromised owner can permanently disable new schedules and purchase-amount updates for a token until the minimum is manually corrected. The configuration is inconsistent with the storage width used by all live schedule purchase amounts.",
+      "exploit_steps": [
+        "The owner calls setTokenMinPurchaseAmount(token, type(uint96).max + 1).",
+        "A user attempts to create a schedule for token with any purchase amount; amounts above uint96.max revert during the cast, while amounts within uint96.max fail the minimum check.",
+        "A user with an existing schedule attempts updatePurchaseAmount; every representable new amount is below the configured minimum and reverts.",
+        "No new schedule or purchase amount update for that token succeeds until the owner lowers the setting."
+      ],
+      "lens": "admin_config#1, admin_config#2",
+      "judge_note": "2 pass(es): admin_config#1, admin_config#2. Condition: The owner configures a token minimum purchase amount above uint96.max. Schedule purchase amounts are stored as uint96, so no representable amount can satisfy the configured minimum. This is a recoverable denial of schedule creation and amount updates caused by trusted configuration.",
+      "poc": null
+    },
+    {
+      "title": "Handler assignment is not bound to the DcaManager serving the pair",
+      "severity": "low",
+      "location": "OperationsAdmin.sol:102-105",
+      "description": "assignHandler validates only that the handler's reported manager points to a manager whose i_operationsAdmin() equals this registry. It does not compare that manager with the DcaManager that will resolve and call the pair. Since handler assignments are add-only and there is no removal or reassignment path, a handler bound to another manager can permanently occupy the pair.",
+      "impact": "A handler can pass registry validation while rejecting every call from the intended DcaManager through onlyDcaManager. The token-route pair then becomes unusable through that manager, and the assignment cannot be corrected except by deploying and using a different route index.",
+      "exploit_steps": [
+        "Deploy a second DcaManager M2 that references the same OperationsAdmin, and deploy a handler H whose immutable i_dcaManager is M2.",
+        "Ensure H reports the expected stablecoin and advertises the required token-handler interfaces.",
+        "The OperationsAdmin owner calls assignHandler(token, routeIndex, H); the registry accepts it because M2.i_operationsAdmin() equals the registry.",
+        "The intended DcaManager M resolves H and calls H.depositToken during createDcaSchedule or depositToken.",
+        "H's onlyDcaManager check sees msg.sender == M rather than M2 and reverts.",
+        "Because the pair and handler are add-only, the owner cannot remove H or assign a correct handler to the same pair."
+      ],
+      "lens": "admin_config#1, admin_config#2",
+      "judge_note": "2 pass(es): admin_config#1, admin_config#2. Condition: The owner assigns a handler bound to a different DcaManager that shares the same OperationsAdmin. assignHandler validates registry affiliation but not equality with the manager serving the pair. The add-only assignment can permanently occupy the pair with a handler that rejects calls from the intended manager.",
+      "poc": null
+    },
+    {
+      "title": "Zero schedule cap disables all new schedule creation",
+      "severity": "low",
+      "location": "DcaManager.sol:412-415",
+      "description": "setMaxSchedulesPerToken stores the caller-provided value without requiring it to be nonzero. When the value is zero, createDcaSchedule always reaches `if (scheduleIds.length >= settings.maxSchedulesPerToken)` and reverts because every length is greater than or equal to zero.",
+      "impact": "A governance misconfiguration or compromised owner can globally disable creation of all new schedules. Existing schedules remain usable, but no new schedule can be opened until governance restores the value.",
+      "exploit_steps": [
+        "The owner calls setMaxSchedulesPerToken(0).",
+        "A user approves the handler and calls createDcaSchedule with otherwise valid parameters.",
+        "The handler deposit is attempted, but the transaction reverts at the zero-cap check and no schedule is created.",
+        "Every subsequent schedule creation remains unavailable while the cap is zero."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "1 pass(es): admin_config#2. Condition: The owner sets maxSchedulesPerToken to zero. Every schedule creation then fails the length-greater-than-or-equal-to-zero check. Existing schedules remain usable, so this is a trusted-configuration denial of new schedule creation.",
+      "poc": null
+    },
+    {
+      "title": "Owner can disable the Uniswap oracle price floor",
+      "severity": "low",
+      "location": "PurchaseUniswap.sol:162-176",
+      "description": "The slippage setters allow amountOutMinimumSafetyCheck to be zero and allow amountOutMinimumPercent to be reduced to that zero value. There is no positive lower bound. Once both are zero, _getAmountOutLowerBound returns zero and a batch with minRbtcOut == 0 reaches Uniswap without any protocol-enforced price floor.",
+      "impact": "A compromised or mistaken owner can remove the route's price-protection guarantee. An allowlisted swapper can then execute purchases during adverse liquidity or price manipulation, spending users' stablecoins for arbitrarily poor positive WRBTC output.",
+      "exploit_steps": [
+        "The owner calls setAmountOutMinimumSafetyCheck(0).",
+        "The owner calls setAmountOutMinimumPercent(0).",
+        "An allowlisted swapper submits a batch with minRbtcOut == 0 and quotedStablecoinIn == 0.",
+        "PurchaseUniswap computes amountOutLowerBound as zero and uses zero as the router amountOutMinimum.",
+        "The router executes at the available pool price, even if the output is near zero, and PurchaseRbtc credits the measured output after the stablecoin input has been spent."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "1 pass(es): admin_config#2. Condition: The owner first lowers the safety check to zero and then sets the live minimum-output percentage to zero. The setters permit both values to be zero, allowing an allowlisted swapper to execute Uniswap purchases with no protocol-enforced oracle price floor. This requires trusted configuration and subsequent adverse execution.",
+      "poc": null
+    },
+    {
+      "title": "Zero-valued lending positions can be debited without any payout",
+      "severity": "low",
+      "location": "DcaManager.sol:737-760 and LendingHandler.sol:164-177",
+      "description": "DcaManager debits a requested withdrawal from the schedule and ignores the handler's returned amount. LendingHandler computes `totalStablecoinInLending = _sharesToStablecoin(userShares, exchangeRate)`; if that value is zero, it clamps `withdrawalAmount` to zero, `_redeemShares` returns zero without redeeming anything, and `_withdrawToken` returns zero. The manager nevertheless permanently stores `tokenBalance - requestedAmount`.",
+      "impact": "If a lending market reports a zero exchange rate or a rate/share combination whose floored value is zero, a user can withdraw a positive schedule balance successfully while receiving no stablecoins. The schedule liability is erased, so the user cannot recover the balance later if the lending market's exchange rate recovers.",
+      "exploit_steps": [
+        "Create and fund a schedule on a lending route, leaving a positive `tokenBalance`.",
+        "Have the lending adapter report an exchange rate of zero, or otherwise make `_sharesToStablecoin(userShares, exchangeRate)` equal zero while the schedule still has a positive balance.",
+        "Call `DcaManager.withdrawToken(token, scheduleId, positiveAmount)` or delete the schedule.",
+        "DcaManager subtracts the requested amount from `tokenBalance` and calls the handler.",
+        "LendingHandler clamps the request to zero, performs no redemption or transfer, and returns zero.",
+        "The manager ignores that return value and leaves the user with a permanently reduced or deleted schedule balance despite paying nothing."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "1 pass(es): edge_case_boundary#2. Condition: A lending position has a positive exchange rate and share balance whose floored stablecoin value is zero. The lending handler returns zero without redeeming shares, while DcaManager has already debited the requested schedule balance. A literal zero exchange rate would instead revert during ceilDiv, but the positive sub-unit-value case reaches the described no-payout path.",
+      "poc": null
+    }
+  ],
+  "rejected": [],
+  "raw_findings": [
+    {
+      "title": "Interest withdrawal can redeem principal due to share-rounding mismatch",
+      "severity": "medium",
+      "location": "LendingHandler.sol:49-63, 316-345",
+      "description": "Interest is computed from the floored stablecoin value of all user shares, but the redemption amount is converted back to shares with Math.ceilDiv. The handler then transfers the measured redemption proceeds without capping them to the calculated interest. For example, with 51 shares, an exchange rate of 2e18, and 51 stablecoin units locked in schedules, the calculated interest is 51 (floor(51 * 2)), but _stablecoinToShares(51, 2e18) returns 26 shares. Redeeming 26 shares produces 52 stablecoin units, so one unit of locked principal is redeemed as interest.",
+      "impact": "A user can withdraw more than their accrued interest, leaving the remaining lending shares worth less than the principal still recorded in DcaManager schedules. The handler becomes undercollateralized and the shortfall is borne by the user's remaining schedule claims or, where pooled lending accounting is involved, by the protocol's collateral.",
+      "exploit_steps": [
+        "Deposit 51 stablecoin units into a lending route when the exchange rate is 1e18, resulting in 51 virtual receipt shares and a schedule balance of 51.",
+        "Wait until the lending exchange rate reaches 2e18 while the schedule still records 51 locked stablecoin units.",
+        "Call DcaManager.withdrawAllAccumulatedInterest with the token and lending route.",
+        "LendingHandler computes total value as 102 and interest as 102 - 51 = 51, then rounds the redemption to ceil(51 / 2) = 26 shares.",
+        "The lending protocol redeems 26 shares for 52 stablecoin units, and LendingHandler transfers all 52 units to the user even though only 51 units were calculated as interest."
+      ],
+      "lens": "accounting#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Batch purchase weights ignore excess stablecoin redeemed by rounded-up shares",
+      "severity": "medium",
+      "location": "LendingHandler.sol:186-220 and PurchaseRbtc.sol:61-67, 154-175",
+      "description": "LendingHandler converts each nominal purchase amount to shares with a ceiling, but only changes purchaseAmounts when the buyer lacks enough shares. When the buyer has enough shares, purchaseAmounts remains nominal even if the rounded-up share redemption is worth more than that amount. PurchaseRbtc then calculates fees and rBTC allocation from the nominal purchaseAmounts rather than the actual stablecoin value retrieved. For example, at an exchange rate of 2e18, a row requesting 1 stablecoin unit redeems 1 share worth 2 units, while a row requesting 2 units also redeems 1 share worth 2 units. The batch retrieves 4 units but uses a purchaseAmountsSum of 3, allocating one-third of output to the first row and two-thirds to the second despite both rows funding 2 units.",
+      "impact": "Rounding surplus from one buyer is silently pooled into the batch while output and fees are allocated using nominal schedule amounts. In mixed-user batches, buyers can subsidize or receive value from one another; a buyer whose row has a rounded-up redemption can receive less rBTC than its actual contribution, while other rows receive more than their actual contribution. The discrepancy grows with the number of rounded rows and is not represented in schedule or allocation accounting.",
+      "exploit_steps": [
+        "Configure a lending route with a minimum purchase amount of 1 and an exchange rate of 2e18.",
+        "Have user A create a schedule with purchaseAmount 1 and hold 1 lending share.",
+        "Have user B create a schedule with purchaseAmount 2 and hold 1 lending share.",
+        "An authorized swapper submits a batch containing both due schedules.",
+        "LendingHandler calculates ceil(1 / 2) = 1 share for A and ceil(2 / 2) = 1 share for B; neither row is clamped, so purchaseAmounts remains [1, 2].",
+        "The handler redeems both shares and retrieves 4 stablecoin units, but PurchaseRbtc uses purchaseAmountsSum = 3 and allocates output in a 1:2 ratio instead of the actual 2:2 funding ratio."
+      ],
+      "lens": "accounting#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "MoC purchase handlers never approve the MoC proxy to pull stablecoins",
+      "severity": "medium",
+      "location": "PurchaseMoc.sol:29-32, PurchaseMoc.sol:51-52",
+      "description": "PurchaseMoc stores the MoC proxy and calls redeemFreeDoc(stablecoinAmount), but never approves the proxy (or the underlying MoC contract) to spend the handler's stablecoin. Unlike the Uniswap and lending paths, there is no approval in the constructor and no approval-restoration function. The standard MoC redeemFreeDoc flow pulls DOC from the caller with transferFrom, so the handler's allowance is zero.",
+      "impact": "All DOC MoC purchase routes (idle and lending) are unusable: batch purchases revert after the manager has prepared the purchase, preventing scheduled rBTC purchases. Funds are not consumed because the transaction rolls back, but the route's core purchase functionality is permanently unavailable unless the handler is redeployed or the external integration unusually bypasses allowance checks.",
+      "exploit_steps": [
+        "Deploy and register an IdleDocHandlerMoc or lending DOC handler with a standard DOC token and MoC proxy.",
+        "Fund a DCA schedule and make it eligible for purchase.",
+        "Have an authorized swapper call batchBuyRbtc for the schedule.",
+        "The handler reaches PurchaseMoc._purchaseRbtc and calls i_mocProxy.redeemFreeDoc(stablecoinAmount).",
+        "The MoC redemption attempts to transfer DOC from the handler, but the handler has never approved the MoC proxy/MoC spender, so the redemption reverts and every DOC MoC purchase remains blocked."
+      ],
+      "lens": "accounting#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Batch purchase allocation uses nominal amounts instead of the value actually redeemed from lending shares",
+      "severity": "medium",
+      "location": "LendingHandler.sol:197-215 and PurchaseRbtc.sol:164-169",
+      "description": "For each lending batch row, `_stablecoinToShares(purchaseAmounts[i], exchangeRate)` determines the shares burned, but `purchaseAmounts[i]` is left unchanged whenever the buyer has enough shares. The protocol then redeems those shares for their full underlying value, while `PurchaseRbtc` allocates the measured output using the unchanged nominal `purchaseAmounts` as weights. Consequently, share-rounding value is taken from one buyer but allocated to other buyers according to nominal schedule amounts.",
+      "impact": "A buyer can receive less rBTC than the stablecoin value actually removed from that buyer's lending position, while other batch participants receive the difference. The schedule balance is also reduced only by the nominal amount, although more lending value may have been redeemed. The discrepancy compounds across purchases and is especially material when receipt-share granularity is coarse or the exchange rate is materially above its scale.",
+      "exploit_steps": [
+        "Use a lending handler whose exchange rate is `2e18` with an exchange-rate scale of `1e18`, so one receipt share is worth two stablecoin units.",
+        "Have buyer A hold one receipt share and a schedule whose purchase amount is 1, and have buyer B hold one receipt share and a schedule whose purchase amount is 2.",
+        "Include both schedules in the same purchase batch with zero fees and a venue that returns one rBTC unit per stablecoin unit.",
+        "The handler computes one share for each row and redeems two stablecoin units for each buyer, for four units total. However, `purchaseAmounts` remains `[1, 2]`, so `PurchaseRbtc` allocates the output in a 1:2 ratio rather than the correct 2:2 ratio.",
+        "Buyer A's schedule is debited by only one stablecoin unit despite two units of lending value being redeemed, and buyer B receives the resulting allocation advantage."
+      ],
+      "lens": "math_precision#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Interest withdrawal can redeem locked principal because the excess-share conversion rounds up",
+      "severity": "medium",
+      "location": "LendingHandler.sol:49-62 and LendingHandler.sol:334-343",
+      "description": "`withdrawInterest` computes interest as the floored share value minus locked principal, then `_redeemShares` converts that interest back to shares using `Math.ceilDiv`. Rounding up the share burn is not bounded by the amount of value above the locked principal. The resulting redemption can consume more value than the calculated interest, leaving the user's remaining receipt shares worth less than the principal still recorded in DcaManager.",
+      "impact": "The contract can pay a user part of their locked principal as interest and leave an undercollateralized schedule. Subsequent principal withdrawal or purchase operations may receive less value or fail once the remaining shares are exhausted. The excess is bounded by the receipt-share rounding unit per call, but can compound across repeated interest withdrawals and schedules.",
+      "exploit_steps": [
+        "Use a lending market with exchange rate `2e18` and scale `1e18`. Give a user `1e18` receipt shares, worth `2e18` stablecoin units.",
+        "Create or retain a schedule on that route with `1e18 + 1` stablecoin units of locked principal.",
+        "Call `withdrawAllAccumulatedInterest` for the route. The handler computes total value as `2e18` and interest as `999999999999999999`.",
+        "The handler computes `ceil(999999999999999999 * 1e18 / 2e18) = 500000000000000000` shares and redeems them. At the exchange rate, those shares are worth `1e18`, which is one unit more than the calculated interest.",
+        "The schedule still records `1e18 + 1` principal, while the remaining shares are worth only `1e18`; the one-unit principal shortfall is created solely by the rounding direction."
+      ],
+      "lens": "math_precision#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "A valid zero oracle price causes all Uniswap purchases to revert",
+      "severity": "medium",
+      "location": "PurchaseUniswap.sol:270-279",
+      "description": "`_getAmountOutLowerBound` checks only the oracle's `isValid` flag and then divides by `currentPrice`: `(stablecoinAmount * i_stablecoinToUsdScale * s_amountOutMinimumPercent) / currentPrice`. There is no check that `currentPrice` is nonzero. An oracle response of `(0, true, ...)` therefore causes a division-by-zero revert.",
+      "impact": "Every purchase through the affected Uniswap handler becomes unavailable until the oracle returns a nonzero price or governance changes the oracle. Existing principal can still generally be withdrawn, but scheduled DCA purchases and rBTC acquisition are denied for the entire route.",
+      "exploit_steps": [
+        "Cause the configured MoC oracle to return `currentPrice = 0` while reporting `isValid = true`, whether due to an oracle failure or a valid-but-zero response from a compatible oracle implementation.",
+        "Have an allowlisted swapper submit any nonempty batch for the affected Uniswap handler.",
+        "The handler reaches `_getAmountOutLowerBound`, evaluates the division by `currentPrice`, and reverts before the swap is executed.",
+        "Repeat attempts continue to revert for every batch until the oracle response or handler configuration is changed."
+      ],
+      "lens": "math_precision#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Allowlisted swapper can permanently block user exits",
+      "severity": "medium",
+      "location": "DcaManager.sol:370-379",
+      "description": "The protected purchase window is stored as one global block number and can be reopened as soon as it expires. `activateProtectedPurchaseWindow` only rejects calls while `block.number < s_userMutationsAllowedFromBlock`; at the expiry block, an allowlisted swapper can immediately set the next unlock block to `block.number + 5`. The guarded user operations use this same global value and therefore remain unavailable indefinitely if a swapper repeats the call every five blocks.",
+      "impact": "A malicious or compromised allowlisted swapper can continuously block every user's principal withdrawals, schedule deletions, schedule edits, interest withdrawals, and lending-share withdrawals. User funds are not directly transferred to the swapper, but exits can be denied indefinitely while the attacker keeps refreshing the window.",
+      "exploit_steps": [
+        "An attacker controls or compromises an address that OperationsAdmin has allowlisted as a swapper.",
+        "The attacker calls `DcaManager.activateProtectedPurchaseWindow()` in block N.",
+        "Before block N+5, users' guarded mutations revert with `DcaManager__UserMutationsLocked`.",
+        "At block N+5, when activation is permitted again, the attacker calls `activateProtectedPurchaseWindow()` again, setting the next unlock block to N+10.",
+        "The attacker repeats this every five blocks, causing user withdrawals and other guarded mutations to revert continuously."
+      ],
+      "lens": "external_calls#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Fee-on-transfer withdrawals debit the full amount while paying less",
+      "severity": "medium",
+      "location": "TokenHandler.sol:80-84 and DcaManager.sol:748-760",
+      "description": "`TokenHandler._withdrawToken` calls `safeTransfer(user, withdrawalAmount)` but does not verify how many tokens the recipient actually receives. It only measures the handler's balance decrease. `DcaManager._withdrawToken` always reduces the schedule balance by the requested `withdrawalAmount` and ignores the handler's measured return value. A token that applies a transfer fee when the handler sends to a user can therefore make the user receive less than the amount by which their schedule was debited. The deposit path checks an exact balance increase, but there is no equivalent recipient-side withdrawal check.",
+      "impact": "Users can lose withdrawal value on a fee-on-transfer or other non-standard stablecoin: their schedule liability is reduced by the full requested amount while their wallet receives only the post-fee amount. Depending on the token's fee mechanics, the handler can also lose more than the schedule debit, reducing backing for other users.",
+      "exploit_steps": [
+        "Governance assigns a stablecoin whose `transfer` succeeds but charges a fee when the handler transfers tokens to an externally owned account; the token does not charge the handler when receiving deposits.",
+        "A user creates and funds a schedule through `createDcaSchedule`, which succeeds because the handler receives the exact requested deposit.",
+        "The user calls `withdrawToken` for amount X.",
+        "`DcaManager` reduces the schedule balance by X before calling the handler.",
+        "`TokenHandler` invokes `safeTransfer(user, X)`, but the user receives less than X because of the token fee; the manager does not restore the shortfall."
+      ],
+      "lens": "external_calls#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Valid zero oracle price causes all Uniswap purchases to revert",
+      "severity": "medium",
+      "location": "PurchaseUniswap.sol:270-279",
+      "description": "`_getAmountOutLowerBound` checks only the oracle's `isValid` flag and then divides by `currentPrice`. It does not reject `currentPrice == 0`. An external oracle response of `(0, true, ...)` therefore causes a Solidity division-by-zero revert before the swap is attempted.",
+      "impact": "A malformed, failed, or compromised oracle that reports a zero price while marking it valid can stop every Uniswap purchase through the handler. DCA schedules remain funded but cannot execute purchases until governance replaces or fixes the oracle.",
+      "exploit_steps": [
+        "Configure the handler with an oracle whose `getPriceInfo()` returns `currentPrice = 0` and `isValid = true`.",
+        "Fund a schedule assigned to the handler and wait until it is purchase-eligible.",
+        "An allowlisted swapper calls `batchBuyRbtc` for that schedule.",
+        "`_getAmountOutLowerBound` evaluates the oracle floor and divides by zero, reverting the entire batch before Uniswap is called."
+      ],
+      "lens": "external_calls#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Zero oracle price permanently blocks Uniswap purchases",
+      "severity": "medium",
+      "location": "PurchaseUniswap.sol:_getAmountOutLowerBound",
+      "description": "The function checks only `isValid` and then divides by `currentPrice`: `minimumRbtcAmount = (stablecoinAmountToSpend * i_stablecoinToUsdScale * s_amountOutMinimumPercent) / currentPrice;`. It does not reject `currentPrice == 0`. Any configured oracle response of `(0, true, ...)` causes a division-by-zero revert for every Uniswap purchase.",
+      "impact": "All purchases through the affected Uniswap handler become unavailable until governance replaces or fixes the oracle. Existing users cannot execute scheduled purchases through that route, and accumulated positions may remain operationally stuck if the route is the only configured exit/purchase path.",
+      "exploit_steps": [
+        "Configure a Uniswap handler with an oracle whose `getPriceInfo()` returns `currentPrice = 0` and `isValid = true`, or wait for the oracle to enter that state.",
+        "Fund a schedule assigned to the handler and make it purchase-eligible.",
+        "Have an allowlisted swapper call `DcaManager.batchBuyRbtc` for that schedule.",
+        "The handler calls `_getAmountOutLowerBound`, divides by zero, and the entire purchase reverts."
+      ],
+      "lens": "external_calls#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Oracle setter accepts non-contract addresses and can brick live Uniswap purchases",
+      "severity": "medium",
+      "location": "PurchaseUniswap.sol:setMocOracle",
+      "description": "setMocOracle only rejects address(0) and does not verify that newOracle contains contract code or implements ICoinPairPrice. Every subsequent purchase calls s_mocOracle.getPriceInfo() in _getAmountOutLowerBound before executing the swap. Pointing the oracle at an EOA or an incompatible contract causes the external call or ABI decoding to revert, disabling purchases for the handler. The setter has no validation preventing this configuration.",
+      "impact": "All live schedules using the affected Uniswap handler cannot execute rBTC purchases until governance changes the oracle again. Principal withdrawals remain available, so this is a recoverable purchase denial of service.",
+      "exploit_steps": [
+        "The handler owner calls setMocOracle with a nonzero EOA address, or with a contract that does not return the ICoinPairPrice.getPriceInfo tuple.",
+        "An authorized swapper submits a batch purchase for a schedule assigned to that handler.",
+        "PurchaseUniswap._getAmountOutLowerBound calls s_mocOracle.getPriceInfo().",
+        "The call or return-data decoding reverts, so the batch cannot purchase any rBTC."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Fee collector changes can permanently strand accumulated rBTC fees",
+      "severity": "medium",
+      "location": "PurchaseFees.sol:setFeeCollector; PurchaseRbtc.sol:_creditFee and _withdrawRbtcChecksEffects",
+      "description": "setFeeCollector accepts any nonzero address, including a burn address or a contract that rejects native rBTC. Fees from later purchases are booked under the current collector by _creditFee, but accumulated balances are keyed permanently by the original collector address. Changing the collector again does not migrate prior credits, and withdrawals always pay the exact credited address through a native call. There is no owner rescue or migration path for a collector whose address cannot receive or control rBTC.",
+      "impact": "Protocol fee rBTC can be irrecoverably burned or locked. A rejecting collector contract cannot withdraw its recorded balance, and a burn address has no private key with which to initiate the manager-mediated withdrawal.",
+      "exploit_steps": [
+        "The handler owner calls setFeeCollector with a nonzero burn address or a contract whose receive/fallback function rejects native rBTC.",
+        "A purchase executes with a nonzero calculated fee, causing _creditFee to record the fee under that collector address.",
+        "The collector attempts to withdraw through DcaManager.withdrawAllAccumulatedRbtc, or the burn address cannot call at all.",
+        "The native payment in _withdrawRbtc fails or cannot be initiated, while changing the fee collector only directs future fees elsewhere and leaves the old credit stranded."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Per-token minimum can be configured above the schedule amount width",
+      "severity": "medium",
+      "location": "DcaManager.sol:setTokenMinPurchaseAmount and _validatePurchaseAmount",
+      "description": "setTokenMinPurchaseAmount stores an arbitrary uint256 without bounding it to the uint96 purchaseAmount field used by every schedule. createDcaSchedule and updatePurchaseAmount first cast the requested amount to uint96 and then require it to be at least the stored minimum. If governance sets a token minimum greater than type(uint96).max, no representable schedule purchase amount can satisfy the check.",
+      "impact": "New schedules for that token cannot be created and existing users cannot update their purchase amount until governance corrects the value. The configuration creates a token-specific onboarding denial of service that is not detectable or prevented by the setter.",
+      "exploit_steps": [
+        "The DcaManager owner calls setTokenMinPurchaseAmount(token, type(uint96).max + 1) or any larger value.",
+        "A user calls createDcaSchedule for that token with any deposit and purchase amount.",
+        "The purchase amount is limited to uint96 and _validatePurchaseAmount compares it against the larger configured minimum.",
+        "The call reverts with DcaManager__PurchaseAmountMustBeAtLeastMinimum, so no schedule can be created for that token."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Handler assignment does not bind the handler to this DcaManager",
+      "severity": "medium",
+      "location": "OperationsAdmin.sol:assignHandler",
+      "description": "The assignment check only verifies that the handler's i_dcaManager() points to a manager whose i_operationsAdmin() equals this registry. It never verifies that the handler is pinned to the DcaManager intended to service the assigned token-route pair. Because multiple DcaManager instances can reference the same OperationsAdmin, a valid handler bound to manager B can be assigned to a pair used by manager A. Calls from manager A then fail TokenHandler.onlyDcaManager, while the pair is permanently occupied because handler assignment is add-only.",
+      "impact": "A mistaken or malicious handler assignment permanently disables deposits, purchases, and exits through the affected manager/pair, with no reassignment or removal path on that route. The only recovery is deploying and registering a different route.",
+      "exploit_steps": [
+        "Deploy DcaManager A and DcaManager B using the same OperationsAdmin.",
+        "Deploy a valid handler whose immutable i_dcaManager is DcaManager B and whose manager points to the shared OperationsAdmin.",
+        "The OperationsAdmin owner assigns that handler to token and routeIndex using assignHandler.",
+        "A user calls DcaManager A.createDcaSchedule or another money-moving operation for that token and route.",
+        "DcaManager A resolves the assigned handler, but the handler rejects the call because msg.sender is manager A rather than its pinned manager B.",
+        "A second handler cannot be assigned to the pair because s_tokenRoute[token][route].handler is already nonzero."
+      ],
+      "lens": "admin_config#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Zero schedule cap disables all new schedule creation",
+      "severity": "medium",
+      "location": "DcaManager.sol:412-415",
+      "description": "setMaxSchedulesPerToken stores the caller-provided value without requiring it to be nonzero. When the value is zero, createDcaSchedule always reaches `if (scheduleIds.length >= settings.maxSchedulesPerToken)` and reverts because every length is greater than or equal to zero.",
+      "impact": "A governance misconfiguration or compromised owner can globally disable creation of all new schedules. Existing schedules remain usable, but no new schedule can be opened until governance restores the value.",
+      "exploit_steps": [
+        "The owner calls setMaxSchedulesPerToken(0).",
+        "A user approves the handler and calls createDcaSchedule with otherwise valid parameters.",
+        "The handler deposit is attempted, but the transaction reverts at the zero-cap check and no schedule is created.",
+        "Every subsequent schedule creation remains unavailable while the cap is zero."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Token purchase minimum can exceed the schedule's representable range",
+      "severity": "medium",
+      "location": "DcaManager.sol:418-423",
+      "description": "setTokenMinPurchaseAmount accepts any nonzero uint256, even values greater than uint96.max. Schedule purchase amounts are first cast to uint96 in createDcaSchedule and updatePurchaseAmount, so no representable purchase amount can satisfy a configured minimum above uint96.max.",
+      "impact": "A mistaken or compromised owner can permanently disable new schedules and purchase-amount updates for a token until the minimum is manually corrected. The configuration is inconsistent with the storage width used by all live schedule purchase amounts.",
+      "exploit_steps": [
+        "The owner calls setTokenMinPurchaseAmount(token, type(uint96).max + 1).",
+        "A user attempts to create a schedule for token with any purchase amount; amounts above uint96.max revert during the cast, while amounts within uint96.max fail the minimum check.",
+        "A user with an existing schedule attempts updatePurchaseAmount; every representable new amount is below the configured minimum and reverts.",
+        "No new schedule or purchase amount update for that token succeeds until the owner lowers the setting."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Fee collector can be set to a non-claimable contract, permanently locking fees",
+      "severity": "medium",
+      "location": "PurchaseFees.sol:78-82",
+      "description": "setFeeCollector only rejects address(0). It accepts the handler itself or any contract that has no way to call DcaManager.withdrawAllAccumulatedRbtc. PurchaseRbtc credits fees in a private mapping keyed by the configured collector, while withdrawals are restricted to DcaManager and always use the external caller as the recipient.",
+      "impact": "If the collector is set to the handler address, all subsequently accrued fee rBTC is booked under the handler address but cannot be withdrawn: the handler has no function that can call DcaManager as itself, and there is no owner rescue or balance migration when the collector changes.",
+      "exploit_steps": [
+        "The handler owner calls setFeeCollector(address(handler)).",
+        "An allowlisted swapper executes a purchase with a nonzero fee.",
+        "PurchaseRbtc._creditFee stores the fee under address(handler) in s_accumulatedRbtc.",
+        "Any EOA or normal contract calling DcaManager.withdrawAllAccumulatedRbtc is treated as the recipient, not address(handler), so it cannot withdraw that balance.",
+        "The fee remains permanently locked because the handler cannot initiate the required manager call and changing the collector does not migrate the old balance."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Handler assignment is not bound to the DcaManager serving the pair",
+      "severity": "medium",
+      "location": "OperationsAdmin.sol:102-105",
+      "description": "assignHandler validates only that the handler's reported manager points to a manager whose i_operationsAdmin() equals this registry. It does not compare that manager with the DcaManager that will resolve and call the pair. Since handler assignments are add-only and there is no removal or reassignment path, a handler bound to another manager can permanently occupy the pair.",
+      "impact": "A handler can pass registry validation while rejecting every call from the intended DcaManager through onlyDcaManager. The token-route pair then becomes unusable through that manager, and the assignment cannot be corrected except by deploying and using a different route index.",
+      "exploit_steps": [
+        "Deploy a second DcaManager M2 that references the same OperationsAdmin, and deploy a handler H whose immutable i_dcaManager is M2.",
+        "Ensure H reports the expected stablecoin and advertises the required token-handler interfaces.",
+        "The OperationsAdmin owner calls assignHandler(token, routeIndex, H); the registry accepts it because M2.i_operationsAdmin() equals the registry.",
+        "The intended DcaManager M resolves H and calls H.depositToken during createDcaSchedule or depositToken.",
+        "H's onlyDcaManager check sees msg.sender == M rather than M2 and reverts.",
+        "Because the pair and handler are add-only, the owner cannot remove H or assign a correct handler to the same pair."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Oracle setter accepts non-contract addresses and can halt live Uniswap purchases",
+      "severity": "medium",
+      "location": "PurchaseUniswap.sol:178-185",
+      "description": "setMocOracle checks only for the zero address and does not require contract code or validate the oracle interface. Purchase execution unconditionally calls s_mocOracle.getPriceInfo() in _getAmountOutLowerBound.",
+      "impact": "Setting the oracle to a non-contract address such as address(1) causes every purchase through the handler to revert during return-data decoding. Existing stablecoin positions cannot execute their scheduled purchases until governance restores a valid oracle.",
+      "exploit_steps": [
+        "The handler owner calls setMocOracle(address(1)).",
+        "An allowlisted swapper submits a valid batch purchase.",
+        "PurchaseUniswap._getAmountOutLowerBound calls getPriceInfo() on address(1), which returns no ABI-encoded data.",
+        "The call reverts while decoding the oracle response, so all Uniswap purchases through that handler fail."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Owner can disable the Uniswap oracle price floor",
+      "severity": "medium",
+      "location": "PurchaseUniswap.sol:162-176",
+      "description": "The slippage setters allow amountOutMinimumSafetyCheck to be zero and allow amountOutMinimumPercent to be reduced to that zero value. There is no positive lower bound. Once both are zero, _getAmountOutLowerBound returns zero and a batch with minRbtcOut == 0 reaches Uniswap without any protocol-enforced price floor.",
+      "impact": "A compromised or mistaken owner can remove the route's price-protection guarantee. An allowlisted swapper can then execute purchases during adverse liquidity or price manipulation, spending users' stablecoins for arbitrarily poor positive WRBTC output.",
+      "exploit_steps": [
+        "The owner calls setAmountOutMinimumSafetyCheck(0).",
+        "The owner calls setAmountOutMinimumPercent(0).",
+        "An allowlisted swapper submits a batch with minRbtcOut == 0 and quotedStablecoinIn == 0.",
+        "PurchaseUniswap computes amountOutLowerBound as zero and uses zero as the router amountOutMinimum.",
+        "The router executes at the available pool price, even if the output is near zero, and PurchaseRbtc credits the measured output after the stablecoin input has been spent."
+      ],
+      "lens": "admin_config#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Allowlisted swappers can bypass the caller slippage bound",
+      "severity": "high",
+      "location": "DcaManager.sol:521-542; PurchaseRbtc.sol:55-65",
+      "description": "The swapper supplies both `minRbtcOut` and `quotedStablecoinIn`, and the handler rescales the minimum as `minRbtcOut * totalStablecoinRetrieved / quotedStablecoinIn` without validating that `quotedStablecoinIn` represents the actual batch input. A swapper can set `minRbtcOut` to zero, which explicitly disables the caller minimum, or inflate `quotedStablecoinIn` to reduce a nonzero minimum arbitrarily. `PurchaseMoc._purchaseRbtc` does not enforce any independent venue floor, so the weakened value is the only protection before the batch is accepted.",
+      "impact": "A compromised or self-dealing allowlisted swapper can execute due schedules through a MoC handler at an arbitrarily poor redemption rate, while still satisfying the contract's weakened minimum. Users' schedules are debited before the handler call and their rBTC allocation is based on the poor measured output.",
+      "exploit_steps": [
+        "Obtain or compromise an address on the OperationsAdmin swapper allowlist.",
+        "Identify due schedules using a `PurchaseMoc` handler.",
+        "Submit `batchBuyRbtc` for those schedules with `minRbtcOut = 0`, or provide a very large `quotedStablecoinIn` relative to the actual retrieved input.",
+        "DcaManager debits every schedule and the handler retrieves the full stablecoin amount.",
+        "MoC redeems the stablecoin at the available venue rate; any nonzero output is accepted because the effective caller minimum was disabled or reduced to a negligible value.",
+        "The resulting poor rBTC amount is credited to users and the fee collector."
+      ],
+      "lens": "adversarial#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Lending withdrawals can overpay when share conversion rounds up",
+      "severity": "medium",
+      "location": "LendingHandler.sol:164-177 and LendingHandler.sol:334-347",
+      "description": "A requested stablecoin amount is converted to receipt shares with `Math.ceilDiv` in `_stablecoinToShares`. The handler then redeems those shares and returns the entire measured stablecoin proceeds, without constraining the proceeds to the requested amount. Meanwhile, DcaManager debits only the requested amount at `DcaManager.sol:748-760`. For exchange rates where the rounded-up share amount is worth more than the request, the excess is paid from the user's principal while the schedule is reduced only by the smaller request. The same issue exists for `withdrawInterest`, where a small positive interest amount can round up to a full share redemption and consume principal-backed shares.",
+      "impact": "Users can split withdrawals or interest withdrawals into many small requests and extract rounding excess from their lending position. The schedule ledger and virtual share balance become under-collateralized because the handler pays more stablecoin than the manager debits.",
+      "exploit_steps": [
+        "Use a lending route whose exchange rate is not an exact integral conversion between stablecoin units and receipt shares.",
+        "Ensure the account has enough booked shares and schedule balance for repeated withdrawals.",
+        "Choose a withdrawal amount `x` such that `ceil(x * exchangeRateDecimals / exchangeRate)` is one or more shares whose rounded-down stablecoin value is greater than `x`.",
+        "Call `withdrawToken` with `x`; the manager reduces the schedule by only `x`, while the handler burns the rounded-up shares and transfers the larger measured redemption amount.",
+        "Repeat with additional small or deliberately chosen amounts while shares remain, extracting the cumulative rounding excess.",
+        "The same sequence can be performed through `withdrawTokenAndInterest` or bulk interest withdrawal when the calculated interest is smaller than the value of the rounded-up share debit."
+      ],
+      "lens": "adversarial#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Allowlisted swapper can permanently lock all user exits without executing a purchase",
+      "severity": "medium",
+      "location": "DcaManager.sol:370-380",
+      "description": "activateProtectedPurchaseWindow() only checks that the previous window expired and then sets s_userMutationsAllowedFromBlock to block.number + 5. It does not require the swapper to submit a purchase batch, nor does it bind the window to a specific batch or schedule. The guarded user operations therefore remain unavailable for the entire window even when no purchase is performed.",
+      "impact": "A malicious or compromised allowlisted swapper can repeatedly activate the global window every fifth block. By submitting the activation transaction first in each eligible block, it can keep amount/period edits, pause changes, schedule deletion, principal withdrawals, interest withdrawals, and lending-share withdrawals permanently unavailable for every user. Existing principal cannot be exited through the normal withdrawal or deletion paths while the attack continues.",
+      "exploit_steps": [
+        "Obtain or compromise an address that OperationsAdmin recognizes as a swapper.",
+        "Call DcaManager.activateProtectedPurchaseWindow() in block N and do not submit any purchase.",
+        "During blocks N through N+4, any user's guarded mutation reverts because block.number is below s_userMutationsAllowedFromBlock.",
+        "In block N+5, submit another activateProtectedPurchaseWindow() transaction before users' transactions. The new allowed block becomes N+10.",
+        "Repeat the activation every five blocks, keeping all guarded user exits unavailable indefinitely."
+      ],
+      "lens": "adversarial#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Lending batch redemption can overfund a row and redistribute another user's principal",
+      "severity": "medium",
+      "location": "LendingHandler.sol:197-209 and PurchaseRbtc.sol:164-169",
+      "description": "LendingHandler._batchRetrieveStablecoin converts each nominal purchase amount to shares with Math.ceil(amount * scale / exchangeRate). When the buyer has enough shares, it leaves purchaseAmounts[i] unchanged even though redeeming the rounded-up share amount can produce more stablecoin than the nominal amount. PurchaseRbtc then allocates the measured redemption output using the unchanged nominal purchaseAmounts as the denominator. Thus a row's extra redeemed value is distributed to all rows according to nominal amounts rather than according to the value actually redeemed by each buyer.",
+      "impact": "A malicious allowlisted swapper who is also a buyer can include a victim's due lending schedule in the same batch as the attacker's schedule. The victim's row can burn receipt shares worth materially more than its nominal schedule debit, while the attacker receives an outsized share of the resulting rBTC. The victim's lending position loses the excess value and the DCA schedule is reduced only by the nominal amount.",
+      "exploit_steps": [
+        "Use a lending handler whose exchange rate is 3 times its share scale, and configure the token minimum purchase amount to 1 base unit. A corresponding state can arise after lending interest accrues.",
+        "Have a victim hold one receipt share and a due schedule with purchaseAmount = 1 and tokenBalance = 1.",
+        "Have the attacker hold sufficient shares and a due schedule with purchaseAmount = 100 and tokenBalance = 100.",
+        "As an allowlisted swapper, submit one batch containing the victim row and the attacker's row, with zero caller minimum output if necessary.",
+        "For the victim row, _stablecoinToShares(1, 3*scale) returns 1 share, which is not greater than the victim's available shares, so purchaseAmounts[0] remains 1. The protocol redemption nevertheless produces 3 stablecoin units for that row's share.",
+        "The attacker row nominally contributes 100, while the batch actually redeems approximately 105 stablecoin units. PurchaseRbtc allocates output using the nominal denominator 101, giving the attacker 100/101 of the rBTC instead of approximately 102/105 based on actual redeemed value.",
+        "The victim receives only 1/101 of the output despite losing approximately 3 stablecoin units of lending value, and the victim's schedule balance decreases by only 1."
+      ],
+      "lens": "adversarial#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Interest withdrawal rounds up to a whole share and can consume locked principal",
+      "severity": "medium",
+      "location": "LendingHandler.sol:50-63 and 334-346",
+      "description": "withdrawInterest() computes interest in stablecoin units, then _redeemShares() converts that amount to receipt shares with a ceiling. A small positive interest amount can therefore require redeeming one whole share. If one share is worth more than the calculated interest, the handler transfers the entire share value while the DcaManager leaves the locked schedule principal unchanged.",
+      "impact": "A user can withdraw more than their accrued interest and consume value backing their DCA schedules. The lending handler's external shares become insufficient to cover the schedule liabilities, breaking the invariant that interest withdrawals redeem only value above locked principal.",
+      "exploit_steps": [
+        "Deposit into a lending route and create a schedule so the user's booked principal is backed by receipt shares.",
+        "Wait until the lending exchange rate reaches a value where one receipt share is worth multiple stablecoin base units, for example 3 stablecoin units per share.",
+        "Use topUpFromInterest() or another permitted balance adjustment to make the schedule's locked principal equal to the user's total share-backed value minus 1 stablecoin unit, leaving exactly 1 unit of reported interest.",
+        "Call withdrawAllAccumulatedInterest() for the lending token and route.",
+        "withdrawInterest() computes stablecoinInterestAmount = 1, but _stablecoinToShares(1, 3*scale) returns 1 share due to ceiling rounding.",
+        "The protocol burns that share and returns approximately 3 stablecoin units, which are transferred to the user, while the DcaManager's locked schedule balance remains unchanged. The resulting shortfall is taken from the principal backing the schedule."
+      ],
+      "lens": "adversarial#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "MoC purchase handlers never approve the MoC proxy to pull stablecoins",
+      "severity": "medium",
+      "location": "PurchaseMoc.sol:43-53",
+      "description": "The MoC purchase path calls `i_mocProxy.redeemFreeDoc(stablecoinAmount)` but never transfers stablecoins to the proxy and never approves `i_mocProxy` to spend `i_stablecoin`. Standard MoC proxy redemption pulls DOC from `msg.sender` using `transferFrom`; here `msg.sender` is the handler, while the only approvals configured by lending handlers are to their lending spender and Uniswap handlers approve only the swap router.",
+      "impact": "Every MoC-backed route (`IdleDocHandlerMoc`, `LayerBankDocHandlerMoc`, `SovrynDocHandlerMoc`, and `TropykusDocHandlerMoc`) cannot execute purchases: `redeemFreeDoc` reverts for insufficient allowance or otherwise cannot consume the handler's DOC, so DCA purchases on all MoC routes are unavailable. Deposited principal remains withdrawable, but the core purchase functionality is broken.",
+      "exploit_steps": [
+        "Deploy or register any handler inheriting `PurchaseMoc` with a standard MoC proxy and fund a schedule with DOC.",
+        "Wait until the schedule is eligible and have an allowlisted swapper call `DcaManager.batchBuyRbtc` for that schedule.",
+        "The manager debits the schedule and invokes the handler's `batchBuyRbtc`; the handler calls `_purchaseRbtc`, which invokes `redeemFreeDoc` without any DOC approval for the MoC proxy.",
+        "The MoC proxy attempts to pull DOC from the handler and reverts because the allowance is zero, causing every MoC purchase to fail."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Zero valid oracle price causes a division-by-zero denial of service",
+      "severity": "medium",
+      "location": "PurchaseUniswap.sol:270-279 (_getAmountOutLowerBound)",
+      "description": "The function checks only `isValid` and then divides by `currentPrice`: `minimumRbtcAmount = (stablecoinAmount * i_stablecoinToUsdScale * s_amountOutMinimumPercent) / currentPrice;`. A price of zero marked valid is not rejected, so every Uniswap purchase reverts with a division-by-zero panic.",
+      "impact": "All purchases through the affected Uniswap handler become unavailable while the oracle reports `(0, true, ...)`. Existing users cannot execute DCA purchases and any multi-handler purchase containing the route reverts. Recovery requires governance to replace or correct the oracle.",
+      "exploit_steps": [
+        "Configure or cause the handler's oracle to return `currentPrice = 0` and `isValid = true`.",
+        "An authorized swapper submits a non-empty batch for the affected handler.",
+        "PurchaseUniswap calls `_getAmountOutLowerBound`.",
+        "The division by `currentPrice` reverts before the swap, so the batch cannot execute."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Zero-valued lending positions can be debited without any payout",
+      "severity": "medium",
+      "location": "DcaManager.sol:737-760 and LendingHandler.sol:164-177",
+      "description": "DcaManager debits a requested withdrawal from the schedule and ignores the handler's returned amount. LendingHandler computes `totalStablecoinInLending = _sharesToStablecoin(userShares, exchangeRate)`; if that value is zero, it clamps `withdrawalAmount` to zero, `_redeemShares` returns zero without redeeming anything, and `_withdrawToken` returns zero. The manager nevertheless permanently stores `tokenBalance - requestedAmount`.",
+      "impact": "If a lending market reports a zero exchange rate or a rate/share combination whose floored value is zero, a user can withdraw a positive schedule balance successfully while receiving no stablecoins. The schedule liability is erased, so the user cannot recover the balance later if the lending market's exchange rate recovers.",
+      "exploit_steps": [
+        "Create and fund a schedule on a lending route, leaving a positive `tokenBalance`.",
+        "Have the lending adapter report an exchange rate of zero, or otherwise make `_sharesToStablecoin(userShares, exchangeRate)` equal zero while the schedule still has a positive balance.",
+        "Call `DcaManager.withdrawToken(token, scheduleId, positiveAmount)` or delete the schedule.",
+        "DcaManager subtracts the requested amount from `tokenBalance` and calls the handler.",
+        "LendingHandler clamps the request to zero, performs no redemption or transfer, and returns zero.",
+        "The manager ignores that return value and leaves the user with a permanently reduced or deleted schedule balance despite paying nothing."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "",
+      "poc": null
+    }
+  ]
+}

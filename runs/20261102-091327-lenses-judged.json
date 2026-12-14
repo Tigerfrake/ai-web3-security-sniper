@@ -1,0 +1,743 @@
+{
+  "_meta": {
+    "target": "/home/tigefrake/Documents/Web3/Contests/Cantina/v4lend/src/shared",
+    "codebase_chars": 107458,
+    "mode": "lenses-judged",
+    "model": "openai/gpt-5.6-luna"
+  },
+  "findings": [
+    {
+      "title": "Caller-controlled router commands can send approved funds to an arbitrary recipient",
+      "severity": "high",
+      "location": "swap/Swapper.sol:90-136 (_routerSwap)",
+      "description": "The function forwards caller-supplied Universal Router or 0x calldata without validating the commands, recipient, or that a real swap occurred. For Universal Router calls, the contract first transfers `params.amountIn` to the router at line 105, after which the supplied commands can simply sweep those tokens to an attacker. The only postcondition is `amountOutDelta >= amountOutMin`; when `amountOutMin` is zero, an output of zero is accepted.",
+      "impact": "A public derived entrypoint that forwards user-supplied swap data can be used to drain the Swapper's existing token balance, up to the supplied `amountIn`, without providing any output.",
+      "exploit_steps": [
+        "Call a derived public function that invokes `_routerSwap` with an ERC20 `tokenIn`, an amount backed by the contract's balance, `amountOutMin = 0`, and `swapData` identifying the configured Universal Router.",
+        "Encode a Universal Router `SWEEP` command that sends the transferred `tokenIn` balance to the attacker's address instead of performing a swap.",
+        "The contract transfers `amountIn` to the Universal Router, which sweeps it to the attacker.",
+        "The output-token balance remains unchanged, so `amountOutDelta` is zero and the check at line 132 succeeds because the minimum is zero."
+      ],
+      "lens": "accounting#2, external_calls#2",
+      "judge_note": "2 pass(es): accounting#2, external_calls#2. Condition: An untrusted caller can reach a derived public entrypoint that exposes arbitrary Universal Router calldata and amountIn against Swapper-held or newly deposited funds. The Swapper transfers the full input to Universal Router without validating commands, recipient, consumption, or returned input, and accepts zero output when amountOutMin is zero. A supplied SWEEP command can therefore send the transferred tokens to an attacker.",
+      "poc": null
+    },
+    {
+      "title": "Fee-first liquidity removal cannot account for fee outflows",
+      "severity": "medium",
+      "location": "swap/Swapper.sol:222-249",
+      "description": "_decreaseLiquidity() records the contract balance before the fee-settling zero-liquidity increase, then unconditionally computes the result as `currency.balanceOfSelf() - balanceBefore` at lines 247-248. The fee-first batch intentionally settles the hook's protocol-fee obligation before the decrease (lines 226-244), which can transfer fee tokens out of this contract. If the fee owed is greater than the principal released by the requested liquidity removal, the final balance is lower than the initial balance and the subtraction underflows. The function cannot represent a negative net delta or return the gross removal amount separately from the fee payment.",
+      "impact": "A position with an outstanding protocol fee larger than the requested removal proceeds, including a zero- or small-liquidity removal, can be permanently unable to use this removal path while the fee condition remains. The transaction reverts even though the PositionManager fee settlement and removal operation itself can complete.",
+      "exploit_steps": [
+        "Create or use a position whose hook has accrued a token0 or token1 protocol-fee obligation.",
+        "Ensure the Swapper has enough of that token for the zero-liquidity INCREASE to settle the fee, but request a liquidity removal whose released amount is smaller than the fee.",
+        "Call a derived contract path that invokes _decreaseLiquidity() with that tokenId and liquidityRemove.",
+        "The fee-first INCREASE transfers the fee from the Swapper, and the DECREASE/TAKE_PAIR returns less than the fee amount.",
+        "At line 247 or 248, the final balance is subtracted from the smaller pre-operation balance, causing an arithmetic underflow and reverting the entire removal."
+      ],
+      "lens": "accounting#1",
+      "judge_note": "1 pass(es): accounting#1. Condition: The fee-first settlement succeeds but its token outflow exceeds the liquidity-removal proceeds for that currency. The function snapshots balances before paying the removal fee and then unconditionally subtracts the snapshot from the final balance. If fee settlement causes a larger outflow than the subsequent removal inflow, the balance-delta subtraction underflows and blocks the removal.",
+      "poc": null
+    },
+    {
+      "title": "Missing swap data silently produces a successful zero-output swap",
+      "severity": "medium",
+      "location": "Swapper.sol:82-137",
+      "description": "When `params.amountIn > 0`, the pair is not a direct WETH/native conversion, and `params.swapData.length == 0`, execution skips both the Universal Router and 0x branches. The function then measures unchanged balances and returns `(0, 0)` without reverting. The declared `MissingSwapData` error is never used.",
+      "impact": "A derived money-moving operation can proceed after a requested swap was not executed, leaving the position or collateral with the wrong token composition while the caller receives no failure signal from `_routerSwap`. This breaks the expected accounting invariant that a nonzero requested swap either executes or reverts, and can cause downstream logic that treats the call as successful to underfund liquidity or leverage operations.",
+      "exploit_steps": [
+        "Call a derived entrypoint that invokes `_routerSwap` for a non-direct ERC20 pair with `amountIn > 0`.",
+        "Provide an empty `swapData` payload and an `amountOutMin` of zero.",
+        "The helper skips both external swap branches, leaves all balances unchanged, and returns `amountInDelta = 0` and `amountOutDelta = 0` without reverting.",
+        "Allow the derived entrypoint to continue using its normal post-swap logic; the requested conversion has silently been omitted."
+      ],
+      "lens": "accounting#2, external_calls#2, adversarial#1, adversarial#2, edge_case_boundary#2",
+      "judge_note": "5 pass(es): accounting#2, external_calls#2, adversarial#1, adversarial#2, edge_case_boundary#2. Condition: amountIn is nonzero, the swap is not a direct WETH/native conversion, swapData is empty, and amountOutMin is zero. The empty-data branch performs no swap, then reports zero balance deltas and succeeds without using the declared MissingSwapData error. Swap-dependent callers can consequently continue with unconverted and potentially unbalanced assets.",
+      "poc": null
+    },
+    {
+      "title": "Native-fee liquidity removals do not forward ETH to the position manager",
+      "severity": "medium",
+      "location": "swap/Swapper.sol:230-244 (_decreaseLiquidity)",
+      "description": "`positionManager.modifyLiquidities` is called without a `{value: ...}` modifier. The removal batch begins with a zero-liquidity `INCREASE_LIQUIDITY` specifically to settle hook fees, and that settlement can require native ETH. `NativeAssetLib.balanceIfNative` exists for forwarding the contract's ETH balance to payable position-manager calls, but it is not used here. ETH held by the Swapper is not automatically available as `msg.value` to the external call.",
+      "impact": "Removing liquidity from a native-token pool whose hook fee is payable in native ETH reverts during the fee-settlement increase, permanently blocking the removal path until the contract is upgraded or the position is otherwise recovered.",
+      "exploit_steps": [
+        "Create or use a position whose pool contains native ETH and whose hook charges a native-token protocol fee during removal.",
+        "Ensure the Swapper holds enough ETH to pay the fee, or that the removal would otherwise produce native ETH.",
+        "Invoke a derived function that calls `_decreaseLiquidity`.",
+        "The fee-first batch reaches the zero-liquidity increase, but `modifyLiquidities` has `msg.value == 0`; native settlement fails and the entire removal reverts."
+      ],
+      "lens": "lifecycle#1, external_calls#2",
+      "judge_note": "2 pass(es): lifecycle#1, external_calls#2. Condition: The removed position contains a native currency and its fee-first hook settlement requires a positive native-token payment. modifyLiquidities is called without msg.value, so the position manager cannot receive native ETH for the fee-settling increase action even if the Swapper holds ETH. The removal therefore reverts until another fee-settlement or recovery path is available.",
+      "poc": null
+    },
+    {
+      "title": "Same-pool tick traversal result is discarded and stale pre-crossing state is used",
+      "severity": "medium",
+      "location": "math/LiquidityCalculator.sol:568-661, 857-945",
+      "description": "calculateSamePool constructs a new TraverseTicksParams memory struct at line 651 and passes the current SwapState and sqrtPrice into _traverseTicks. _traverseTicks updates params.state, params.sqrtPrice, and params.state amounts/liquidity while crossing initialized ticks, but it does not return the updated values. Because the nested SwapState and scalar sqrtPrice were copied into the temporary TraverseTicksParams struct, the caller's original state and sqrtPrice remain at their pre-traversal snapshots. Lines 653-661 then read lastLiquidity, lastAmount0, lastAmount1, and sqrtPriceLast from this stale state, causing the analytic solver and returned final price to ignore liquidity changes at crossed ticks.",
+      "impact": "For a same-pool balancing swap whose path crosses an initialized tick, the calculator returns an input amount, output amount, and final sqrtPrice based on the old liquidity and token balances rather than the post-crossing pool state. An integrating liquidity manager can therefore execute an incorrectly sized swap, leaving the deposit imbalanced or causing an optimistic quote to be used for downstream slippage and accounting decisions.",
+      "exploit_steps": [
+        "Use a V4 pool with an initialized tick between the current price and the price movement required by the supplied token amounts, with a liquidityNet change at that tick.",
+        "Call calculateSamePool with amounts that make _traverseTicks cross that initialized tick.",
+        "_traverseTicks updates only its local TraverseTicksParams.state and TraverseTicksParams.sqrtPrice, then returns without exposing those updates.",
+        "calculateSamePool reads the original state at lines 657-661 and computes the final swap using the pre-crossing liquidity and amounts.",
+        "Apply the returned plan to the actual pool; the actual swap encounters the crossed-tick liquidity configuration, so its result differs from the calculator's stale plan."
+      ],
+      "lens": "lifecycle#2, temporal_staleness#2",
+      "judge_note": "2 pass(es): lifecycle#2, temporal_staleness#2. Condition: The balancing traversal crosses at least one initialized tick. calculateSamePool passes a copied SwapState and sqrtPrice into _traverseTicks, whose updates remain in the temporary parameter struct. The caller then reads stale pre-crossing liquidity, amounts, and price, producing an incorrectly sized or optimistic balancing quote.",
+      "poc": null
+    },
+    {
+      "title": "Constant-liquidity quotes report input that the capped route cannot consume",
+      "severity": "medium",
+      "location": "math/LiquidityCalculator.sol:_planConstantLiquidity and _routeOutput (lines 472-488, 495-516)",
+      "description": "_planConstantLiquidity sets inputAmount to the entire surplus-side balance, while _routeOutput caps nextSqrtPrice at MIN_SQRT_PRICE + 1 or MAX_SQRT_PRICE - 1 when the supplied input would move the route beyond the valid price domain. The capped output is returned, but the input is never reduced to the amount actually consumed to reach that bound. Thus the returned plan can claim that a large amount was swapped while outputAmount only prices the smaller amount that reaches the price bound.",
+      "impact": "Integrators executing the returned plan can transfer or approve more input than the quoted output supports. Depending on router behavior, the unused input can remain stranded in the router, the swap can revert because the exact-input amount cannot be fully consumed, or downstream accounting can treat unspent input as swapped. This also breaks the calculator's input/output economic invariant.",
+      "exploit_steps": [
+        "Call the constant-liquidity calculateSimple overload with nonzero swapLiquidity, a route sqrt price close to MIN_SQRT_PRICE or MAX_SQRT_PRICE, valid fees, and a position outside its range so the planner selects the entire surplus balance as input.",
+        "Choose amount0 or amount1 large enough that the net input would move the route past the corresponding TickMath price bound.",
+        "Observe that _routeOutput caps nextSqrtPrice and computes only the output available up to that bound, but _planConstantLiquidity still returns the original full surplus amount as inputAmount.",
+        "Execute a swap using the returned inputAmount; the route can only consume the bounded amount, causing unspent-input handling, a revert, or incorrect accounting."
+      ],
+      "lens": "math_precision#1",
+      "judge_note": "1 pass(es): math_precision#1. Condition: The constant-liquidity route input would drive the simulated price to a price-domain bound before consuming the full planned input. _planConstantLiquidity retains the full surplus amount while _routeOutput caps only the resulting price and output. The returned plan can therefore claim an input larger than the route actually prices or consumes.",
+      "poc": null
+    },
+    {
+      "title": "Saturating liquidity comparison can select the wrong swap direction",
+      "severity": "medium",
+      "location": "math/LiquidityCalculator.sol:1218-1222, 1227-1235",
+      "description": "_checkSwapDirectionInRange compares the two liquidity requirements after _mulDivSaturating has clamped every result that does not fit uint256 to type(uint256).max. Saturation does not preserve ordering when both sides overflow. For example, with sqrtPrice = 2**96, ticks -1 and 1, amount0 = 2**245, and amount1 = 2**244, the true token0-supported liquidity is greater than the token1-supported liquidity, so the direction should be token0-to-token1. Both calculated values overflow and become uint256.max, causing liquidity0 > liquidity1 to be false and selecting token1-to-token0 instead.",
+      "impact": "A caller using swapDirection or any planner that relies on _shouldSwap0to1 can swap the non-surplus token, charging unnecessary fees and materially worsening the deposit balance. The inputs are valid uint256 values and can be supplied by a large-token or high-decimal asset.",
+      "exploit_steps": [
+        "Use an in-range position with lowerTick = -1, upperTick = 1 and sqrtPriceX96 = 2**96.",
+        "Supply amount0 = 2**245 and amount1 = 2**244 to swapDirection or a calculateSimple/calculateSamePool call.",
+        "The token0 liquidity calculation and token1 liquidity calculation both saturate to uint256.max, even though the uncapped token0 requirement is larger.",
+        "Observe that the function returns false, selecting token1-to-token0 rather than the correct token0-to-token1 direction.",
+        "Execute the returned plan; the planner can consume token1 and pay swap fees despite token0 being the surplus side."
+      ],
+      "lens": "math_precision#1, adversarial#1",
+      "judge_note": "2 pass(es): math_precision#1, adversarial#1. Condition: The liquidity comparison reaches uint256 saturation, including cases where intermediate products overflow or both side estimates clamp to uint256.max. _checkSwapDirectionInRange uses saturating arithmetic that does not preserve ordering under overflow and can also saturate before the final Q96 scaling. The planner can consequently choose the wrong surplus token and swap direction.",
+      "poc": null
+    },
+    {
+      "title": "Same-pool analytic quote rounds fee gross-up down",
+      "severity": "medium",
+      "location": "math/LiquidityCalculator.sol:696-710 and 729-743",
+      "description": "The analytic same-pool solver converts the net token amount required to move the price into a gross amount including the pool fee with `mulDiv(MAX_FEE_PIPS, MAX_FEE_PIPS - state.feeRate)`, which floors the result. Uniswap's exact-input swap logic charges the fee with rounding up, so the required gross amount is `ceil(netAmount * MAX_FEE_PIPS / (MAX_FEE_PIPS - fee))`. When the quotient is non-integral, the returned `inputAmount` is one unit too small while `outputAmount` is calculated for the larger target price movement.",
+      "impact": "The returned plan can claim an output that the actual pool swap cannot produce. Integrators using the calculator's output as `amountOutMinimum` can have valid swaps revert; if no matching minimum is enforced, the position receives less output than quoted and can remain imbalanced.",
+      "exploit_steps": [
+        "Use a pool with a nonzero fee and an in-range position whose analytic partial swap requires a net input amount `N` such that `N * 1e6` is not divisible by `1e6 - feeRate`.",
+        "Provide token amounts that cause `calculateSamePool` to enter the analytic branch at lines 705-710 or 738-743.",
+        "Observe that the function returns `floor(N * 1e6 / (1e6 - feeRate))` as part of `inputAmount`, whereas the pool's `SwapMath.computeSwapStep` requires the rounded-up gross amount.",
+        "Execute the returned input amount against the pool. The pool consumes one less unit of effective input than the quoted price movement and returns less than the reported `outputAmount`, causing an exact quoted minimum to revert or leaving the minted position underfunded."
+      ],
+      "lens": "math_precision#2",
+      "judge_note": "1 pass(es): math_precision#2. Condition: The fee gross-up quotient is non-integral and the returned input is used as an exact-input amount or as the basis for amountOutMinimum. The same-pool solver floors the fee gross-up, whereas reaching the computed net amount may require rounding up. Its input can thus be one unit short of the amount needed for the quoted price movement, causing optimistic quotes or valid swaps to revert.",
+      "poc": null
+    },
+    {
+      "title": "Same-pool planning has an attacker-controlled unbounded tick-crossing loop",
+      "severity": "medium",
+      "location": "math/LiquidityCalculator.sol:650-651 and _traverseTicks at lines 857-945",
+      "description": "calculateSamePool calls _traverseTicks without any maximum crossing count or total-work bound. _traverseTicks repeatedly searches for and crosses initialized ticks until the simulated balance direction reverses. Unlike the external-route planner, which enforces MAX_ROUTE_QUOTE_CROSSINGS, the same-pool planner can process an arbitrarily large number of initialized ticks and performs external getTickLiquidity calls for every crossing.",
+      "impact": "An attacker can populate a permissionless V4 pool with many dust positions at successive initialized ticks while maintaining nonzero active liquidity. A sufficiently large one-sided calculation then traverses those ticks and can exhaust the transaction gas limit. Any synchronous deposit, rebalance, leverage, or automation flow that relies on calculateSamePool can be made to revert, preventing users from executing the affected operation.",
+      "exploit_steps": [
+        "In a pool used by an integrating caller, create many initialized ticks in the intended swap direction by adding small-liquidity positions with successive boundaries.",
+        "Maintain enough base liquidity that the simulated route continues crossing the initialized ticks rather than stopping immediately at zero liquidity.",
+        "Submit or cause an integration call to calculateSamePool with a sufficiently large surplus amount and a range whose balancing point lies beyond the attacker-created tick ladder.",
+        "_traverseTicks enters its do-while loop and processes every initialized tick without a crossing limit until the caller runs out of gas, reverting the surrounding state-changing operation."
+      ],
+      "lens": "adversarial#1, adversarial#2, edge_case_boundary#1",
+      "judge_note": "3 pass(es): adversarial#1, adversarial#2, edge_case_boundary#1. Condition: A permissionless pool participant can initialize many successive ticks and a state-changing vault, hook, or automator invokes calculateSamePool over that span. _traverseTicks has no crossing or total-work bound and performs bitmap searches and pool-manager reads for each tick. A pool with sufficiently many initialized ticks can make the dependent state-changing operation exceed its gas limit and revert.",
+      "poc": null
+    },
+    {
+      "title": "One-unit in-range surpluses are always treated as zero swap",
+      "severity": "medium",
+      "location": "math/LiquidityCalculator.sol:527-555 (_solveRouteInputInRange) and 406-445 (_solveInputOnQuote)",
+      "description": "Both in-range bisection solvers return the lower bracket. When the surplus-side input is exactly one raw unit, `hi == 1`, so `_solveRouteInputInRange` fails its `hi - lo > 1` loop condition and returns `0`; `_solveInputOnQuote` likewise has `tolerance == 1`, skips its loop, and returns `0`. This occurs even when swapping that one unit would produce at least one unit of the deficient token.",
+      "impact": "A valid in-range deposit containing a one-unit surplus is planned as a no-op. For zero-decimal tokens, that single raw unit can be an economically significant whole token; the resulting liquidity deposit can mint no or materially less liquidity and leave the user's surplus asset stranded or cause the downstream mint/rebalance operation to revert.",
+      "exploit_steps": [
+        "Select a valid in-range position and a route with zero or low fees and sufficient liquidity such that one unit of token0 produces at least one unit of token1.",
+        "Call either `calculateSimple` with `amount0 = 1, amount1 = 0` or the corresponding same-pool planner with the same one-unit surplus.",
+        "The direction check selects token0-to-token1, but the solver's high bracket is `1`; its loop does not execute and it returns `inputAmount = 0` and `outputAmount = 0`.",
+        "Execute the returned plan; no balancing swap occurs even though a one-unit swap was feasible, leaving the deposit one-sided or causing the subsequent in-range liquidity mint to fail."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "1 pass(es): edge_case_boundary#1. Condition: The surplus-side amount is exactly one raw unit and swapping it would produce at least one unit of the deficient token. Both bisection solvers return the lower bracket and skip iteration when the high bound is one, so a one-unit surplus is always planned as no swap. This can strand an economically meaningful unit for zero-decimal or otherwise coarse tokens.",
+      "poc": null
+    },
+    {
+      "title": "Liquidity-removal minimums do not account for fee-on-transfer deductions",
+      "severity": "low",
+      "location": "Swapper.sol:_decreaseLiquidity (lines 230-248)",
+      "description": "The supplied minima are encoded into the PositionManager's DECREASE_LIQUIDITY action, while the subsequent TAKE_PAIR transfers the withdrawn tokens to address(this). The code then reports the balance difference after that transfer. For a fee-on-transfer token, the PositionManager can validate the gross liquidity-withdrawal amount against amount0Min/amount1Min, while the token transfer to this contract deducts a fee. There is no post-TAKE_PAIR check that the net balance increase still satisfies the requested minimum.",
+      "impact": "A caller can receive less than the requested minimum amount even though the removal succeeds. The transfer-tax recipient, potentially controlled by the token issuer, captures the difference; downstream accounting also treats the reduced net amount as the removal result.",
+      "exploit_steps": [
+        "Use a fee-on-transfer ERC20 as one of the position currencies and create a position containing that token.",
+        "Call a derived contract operation that invokes _decreaseLiquidity with amount0Min or amount1Min equal to the expected gross withdrawal.",
+        "The DECREASE_LIQUIDITY action passes its gross output minimum, then TAKE_PAIR transfers the token to the Swapper contract.",
+        "The token deducts its transfer fee during TAKE_PAIR, so the Swapper's post-operation balance increase is below the requested minimum even though the PositionManager call does not revert."
+      ],
+      "lens": "external_calls#1",
+      "judge_note": "1 pass(es): external_calls#1. Condition: A fee-on-transfer token is used as a position currency. PositionManager minimums can be checked against gross removal amounts before TAKE_PAIR, while the transfer to the Swapper may deliver less. The returned net balance delta can therefore fall below the requested minimum; this depends on exotic token transfer behavior.",
+      "poc": null
+    },
+    {
+      "title": "Balance-delta accounting is unsafe for rebasing tokens",
+      "severity": "low",
+      "location": "Swapper.sol:_routerSwap (lines 83-84 and 129-130), Swapper.sol:_decreaseLiquidity (lines 222-248)",
+      "description": "Both helpers assume that the difference between pre-call and post-call token balances is exclusively caused by the intended transfer. _routerSwap computes amountOutDelta as balanceOutAfter - balanceOutBefore and amountInDelta as balanceInBefore - balanceInAfter; _decreaseLiquidity uses the same pattern for removal proceeds. A rebasing token can change the contract's balance during the external router, WETH, hook, or PositionManager call. A positive rebase of an output token is counted as swap output or liquidity proceeds, while a negative rebase can cause the subtraction to underflow and revert.",
+      "impact": "If a derived contract credits, deposits, mints shares, or sizes liquidity using these returned amounts, an attacker-controlled or callback-triggered positive rebase can cause it to over-credit value that was not received from the swap or withdrawal. Negative rebases can permanently make swaps or withdrawals involving the token revert until the token balance changes again.",
+      "exploit_steps": [
+        "Provide an accepted rebasing token as tokenOut, or as a position currency, and ensure the Swapper already holds a balance of that token.",
+        "Invoke a derived swap or liquidity-removal operation; the helper records the pre-call balances.",
+        "During the external call, trigger a positive rebase affecting the Swapper, either through the token's transfer behavior or another callable token operation.",
+        "The helper subtracts the old balance from the rebased balance and reports the rebase increase as amountOutDelta or removal proceeds; downstream logic can then credit or mint against the inflated amount.",
+        "Alternatively, trigger a negative rebase of tokenIn between the snapshots; the balance-after value becomes smaller than the balance-before value and the subtraction at _routerSwap line 129 or _decreaseLiquidity line 247 reverts."
+      ],
+      "lens": "external_calls#1, external_calls#2",
+      "judge_note": "2 pass(es): external_calls#1, external_calls#2. Condition: A rebasing, callback-mutating, or otherwise non-standard token changes balances during the router or removal external call. The router and removal helpers treat balance differences as if the intended transfer were the only balance change. Rebases or transfer-side effects can fabricate output or proceeds, inflate deltas, or make checked subtractions revert; this requires non-standard token behavior.",
+      "poc": null
+    },
+    {
+      "title": "Large swap amounts are truncated or overflow when cast to int256",
+      "severity": "low",
+      "location": "math/LiquidityCalculator.sol:374-377 and 891-915",
+      "description": "The tick-walking paths convert caller-supplied uint256 amounts to int256 and negate them: `-int256(remaining)` and `-int256(params.state.amount0Target/amount1Target)`. Values above `type(int256).max` do not represent the original amount. For example, `type(uint256).max` converts to `-1` and negates to `1`, while `2**255` can overflow during negation. The resulting quote therefore prices only a tiny amount or reverts instead of processing the supplied amount.",
+      "impact": "A caller holding a token balance above the signed-integer limit can receive a materially undersized or reverting liquidity-balancing plan. If a consuming contract trusts the returned plan, it can execute an unbalanced swap or be unable to process the deposit.",
+      "exploit_steps": [
+        "Use a valid V4 pool and position range with a nonzero active liquidity value.",
+        "Call the live-route `calculateSimple` with the position below or above its range so the full surplus amount is selected as `inputAmount`, and supply an amount greater than `type(int256).max`.",
+        "The quote reaches `_quoteThroughTicksState`, where `-int256(remaining)` truncates the amount or overflows.",
+        "Observe that the calculator returns a quote for only a small portion of the requested amount or reverts instead of producing a quote for the full input."
+      ],
+      "lens": "edge_case_boundary#1, edge_case_boundary#2",
+      "judge_note": "2 pass(es): edge_case_boundary#1, edge_case_boundary#2. Condition: The quoted input or traversal target exceeds type(int256).max. Casting such uint256 values to int256 and negating them truncates values such as uint256.max to an effective input of one, while the minimum signed value can revert or wrap. The calculator can therefore return a severely undersized quote or fail for extreme-sized inputs.",
+      "poc": null
+    },
+    {
+      "title": "Token1-to-token0 quote overflows before applying the price ceiling",
+      "severity": "low",
+      "location": "math/LiquidityCalculator.sol:509-513",
+      "description": "The token1-to-token0 constant-liquidity path computes `uint256 nextRaw = uint256(route.sqrtPrice) + FullMath.mulDiv(amountInNet, FixedPoint96.Q96, route.liquidity);` and only then checks whether `nextRaw >= TickMath.MAX_SQRT_PRICE`. With a sufficiently large valid input, the addition itself overflows before the intended ceiling clamp is reached.",
+      "impact": "Valid maximum-sized token1 inputs can make the public calculator revert instead of returning a capped quote. This can block a deposit or automated liquidity operation whenever a large surplus amount is passed to the planner.",
+      "exploit_steps": [
+        "Call the pure `calculateSimple` overload with a nonzero route price, `swapLiquidity = 2**96`, `feeRate = 0`, and `outputFeePips = 0`.",
+        "Set the position price below `sqrtLower` and provide `amount1 = type(uint256).max`, `amount0 = 0`, so the planner selects the token1-to-token0 out-of-range branch and attempts to quote the full amount.",
+        "The expression `FullMath.mulDiv(amountInNet, Q96, swapLiquidity)` evaluates to approximately `type(uint256).max`.",
+        "Adding `route.sqrtPrice` to that result overflows before the `nextRaw >= MAX_SQRT_PRICE` check executes, causing the calculation to revert."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "1 pass(es): edge_case_boundary#2. Condition: A token1-to-token0 quote has a sufficiently large input and low liquidity that the computed next price plus the current price overflows uint256. The constant-liquidity path performs the addition before checking the maximum sqrt-price ceiling, so checked arithmetic reverts instead of returning a capped quote. This is limited to extreme-sized inputs and shallow liquidity.",
+      "poc": null
+    },
+    {
+      "title": "Proportional liquidity removal uses an overflowing multiply instead of mulDiv",
+      "severity": "low",
+      "location": "planning/AutoLeverageLib.sol:141-145",
+      "description": "`liquidityToRemove` calculates `uint128(uint256(currentLiquidity) * removeValue / totalValue)`. The multiplication occurs before division in uint256 arithmetic, so it can overflow even when `removeValue <= totalValue` and the final proportional result would fit in uint128. The subsequent cap check is also performed after the narrowing cast, so values exceeding uint128 can be truncated before being compared.",
+      "impact": "A leverage or deleverage operation using large but valid value parameters can revert during liquidity sizing, denying the operation. If the proportional result exceeds uint128, the post-cast cap check can also return an incorrect, under-sized liquidity amount.",
+      "exploit_steps": [
+        "Invoke a consuming leverage component with `currentLiquidity = type(uint128).max`, `removeValue = 2**255`, and `totalValue = type(uint256).max`.",
+        "These values satisfy `removeValue <= totalValue`, but `uint256(currentLiquidity) * removeValue` exceeds uint256.",
+        "The multiplication at line 142 overflows and the sizing call reverts before calculating the valid proportional result.",
+        "For an oversized final quotient, observe that the uint128 cast truncates it before line 143, preventing the cap from reliably limiting the result to `currentLiquidity`."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "1 pass(es): edge_case_boundary#2. Condition: The product currentLiquidity * removeValue exceeds uint256.max, or removeValue exceeds totalValue in a way that makes the narrowing cast relevant. liquidityToRemove multiplies before dividing and narrows to uint128 before its cap check. Large otherwise-valid value parameters can therefore revert or produce an incorrect removal amount, though the condition requires unusually large scaling.",
+      "poc": null
+    }
+  ],
+  "rejected": [
+    {
+      "finding": {
+        "title": "Same-pool planner crosses beyond the requested range before solving",
+        "severity": "medium",
+        "location": "math/LiquidityCalculator.sol:857-945 and 679-747",
+        "description": "_traverseTicks() advances the simulated price all the way to the next initialized tick before checking whether the swap direction has reversed. If that next initialized tick lies beyond the requested position range, the traversal leaves the price below sqrtLower or above sqrtUpper. The caller then still invokes _calculateSwap0to1() or _calculateSwap1to0() because it only checks the opposite bound (for example, line 739 invokes _calculateSwap1to0 when sqrtPriceLast >= sqrtLower, even when sqrtPriceLast is already above sqrtUpper). The analytic solvers assume the current price is inside the range; with a price below sqrtLower, _calculateSwap0to1() can underflow the unchecked coefficient calculation at line 1005, and with a price above sqrtUpper the analogous coefficient in _calculateSwap1to0() can underflow at line 1066. If the arithmetic does not revert, the returned input/output amounts include a price movement outside the requested range and do not represent a valid balancing swap.",
+        "impact": "Valid pool states can make calculateSamePool revert, preventing automated repositioning or deposits. In cases where the wrapped arithmetic does not revert, the planner can return an incorrectly sized swap, causing the caller to execute an unbalanced liquidity deposit and leave value stranded or expose the caller to unexpected swap execution.",
+        "exploit_steps": [
+          "Use a pool with nonzero active liquidity and a current tick inside a requested position range.",
+          "Choose the requested lower or upper tick so that the next initialized pool tick in the swap direction lies beyond that range, with no initialized tick between the current price and the range boundary.",
+          "Supply a sufficiently large surplus amount so the simulated swap reaches that next initialized tick.",
+          "Call calculateSamePool() in the corresponding direction, for example with a token0-heavy balance for zeroForOne.",
+          "_traverseTicks() crosses the out-of-range initialized tick, then detects the direction reversal only after the overshoot.",
+          "The analytic solver is called with a price outside the requested range and either reverts from the unchecked coefficient/discriminant arithmetic or returns a quote based on the invalid overshot state."
+        ],
+        "lens": "accounting#1",
+        "judge_note": "",
+        "poc": null
+      },
+      "members": [
+        1
+      ],
+      "reason": "The traversal mutates a copied TraverseTicksParams state, so the caller never observes a post-crossing price outside the range. The caller's original in-range or out-of-range price therefore follows the corresponding branch, making the claimed crossed-state underflow path unreachable."
+    }
+  ],
+  "raw_findings": [
+    {
+      "title": "Same-pool planner crosses beyond the requested range before solving",
+      "severity": "medium",
+      "location": "math/LiquidityCalculator.sol:857-945 and 679-747",
+      "description": "_traverseTicks() advances the simulated price all the way to the next initialized tick before checking whether the swap direction has reversed. If that next initialized tick lies beyond the requested position range, the traversal leaves the price below sqrtLower or above sqrtUpper. The caller then still invokes _calculateSwap0to1() or _calculateSwap1to0() because it only checks the opposite bound (for example, line 739 invokes _calculateSwap1to0 when sqrtPriceLast >= sqrtLower, even when sqrtPriceLast is already above sqrtUpper). The analytic solvers assume the current price is inside the range; with a price below sqrtLower, _calculateSwap0to1() can underflow the unchecked coefficient calculation at line 1005, and with a price above sqrtUpper the analogous coefficient in _calculateSwap1to0() can underflow at line 1066. If the arithmetic does not revert, the returned input/output amounts include a price movement outside the requested range and do not represent a valid balancing swap.",
+      "impact": "Valid pool states can make calculateSamePool revert, preventing automated repositioning or deposits. In cases where the wrapped arithmetic does not revert, the planner can return an incorrectly sized swap, causing the caller to execute an unbalanced liquidity deposit and leave value stranded or expose the caller to unexpected swap execution.",
+      "exploit_steps": [
+        "Use a pool with nonzero active liquidity and a current tick inside a requested position range.",
+        "Choose the requested lower or upper tick so that the next initialized pool tick in the swap direction lies beyond that range, with no initialized tick between the current price and the range boundary.",
+        "Supply a sufficiently large surplus amount so the simulated swap reaches that next initialized tick.",
+        "Call calculateSamePool() in the corresponding direction, for example with a token0-heavy balance for zeroForOne.",
+        "_traverseTicks() crosses the out-of-range initialized tick, then detects the direction reversal only after the overshoot.",
+        "The analytic solver is called with a price outside the requested range and either reverts from the unchecked coefficient/discriminant arithmetic or returns a quote based on the invalid overshot state."
+      ],
+      "lens": "accounting#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Fee-first liquidity removal cannot account for fee outflows",
+      "severity": "medium",
+      "location": "swap/Swapper.sol:222-249",
+      "description": "_decreaseLiquidity() records the contract balance before the fee-settling zero-liquidity increase, then unconditionally computes the result as `currency.balanceOfSelf() - balanceBefore` at lines 247-248. The fee-first batch intentionally settles the hook's protocol-fee obligation before the decrease (lines 226-244), which can transfer fee tokens out of this contract. If the fee owed is greater than the principal released by the requested liquidity removal, the final balance is lower than the initial balance and the subtraction underflows. The function cannot represent a negative net delta or return the gross removal amount separately from the fee payment.",
+      "impact": "A position with an outstanding protocol fee larger than the requested removal proceeds, including a zero- or small-liquidity removal, can be permanently unable to use this removal path while the fee condition remains. The transaction reverts even though the PositionManager fee settlement and removal operation itself can complete.",
+      "exploit_steps": [
+        "Create or use a position whose hook has accrued a token0 or token1 protocol-fee obligation.",
+        "Ensure the Swapper has enough of that token for the zero-liquidity INCREASE to settle the fee, but request a liquidity removal whose released amount is smaller than the fee.",
+        "Call a derived contract path that invokes _decreaseLiquidity() with that tokenId and liquidityRemove.",
+        "The fee-first INCREASE transfers the fee from the Swapper, and the DECREASE/TAKE_PAIR returns less than the fee amount.",
+        "At line 247 or 248, the final balance is subtracted from the smaller pre-operation balance, causing an arithmetic underflow and reverting the entire removal."
+      ],
+      "lens": "accounting#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Universal Router can retain or transfer the entire input token balance",
+      "severity": "high",
+      "location": "Swapper.sol:100-109",
+      "description": "For Universal Router swaps, the contract transfers the full `params.amountIn` to `universalRouter` before execution, but does not require the router to consume that amount or return unused input tokens. The only postcondition is `amountOutDelta >= amountOutMin`. The documented requirement that swap data include an input-token sweep is not enforced, and `amountInDelta` counts the transfer to the router as spent even if the router retains or redirects the tokens.",
+      "impact": "A caller able to supply swap calldata can cause protocol-held input tokens to be stranded in the Universal Router or sent to an attacker. For example, a valid `SWEEP` command can transfer the tokens just deposited into the router directly to the attacker while setting `amountOutMin` to zero.",
+      "exploit_steps": [
+        "Ensure a derived contract invoking `_routerSwap` holds an ERC20 `tokenIn` balance.",
+        "Invoke its swap entrypoint with `tokenIn`, a different `tokenOut`, `amountIn = X`, and `amountOutMin = 0`, supplying Universal Router data identified by the configured router address.",
+        "Encode a valid Universal Router `SWEEP` command for `tokenIn` with the recipient set to the attacker, or encode a swap that consumes less than X without sweeping the remainder.",
+        "The helper transfers all X tokens to the Universal Router at line 105 and executes the attacker-controlled command.",
+        "The router sends the input tokens to the attacker or retains the unused remainder; the helper observes the transfer as `amountInDelta` and succeeds because the output minimum is zero."
+      ],
+      "lens": "accounting#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Missing swap data silently produces a successful zero-output swap",
+      "severity": "medium",
+      "location": "Swapper.sol:82-137",
+      "description": "When `params.amountIn > 0`, the pair is not a direct WETH/native conversion, and `params.swapData.length == 0`, execution skips both the Universal Router and 0x branches. The function then measures unchanged balances and returns `(0, 0)` without reverting. The declared `MissingSwapData` error is never used.",
+      "impact": "A derived money-moving operation can proceed after a requested swap was not executed, leaving the position or collateral with the wrong token composition while the caller receives no failure signal from `_routerSwap`. This breaks the expected accounting invariant that a nonzero requested swap either executes or reverts, and can cause downstream logic that treats the call as successful to underfund liquidity or leverage operations.",
+      "exploit_steps": [
+        "Call a derived entrypoint that invokes `_routerSwap` for a non-direct ERC20 pair with `amountIn > 0`.",
+        "Provide an empty `swapData` payload and an `amountOutMin` of zero.",
+        "The helper skips both external swap branches, leaves all balances unchanged, and returns `amountInDelta = 0` and `amountOutDelta = 0` without reverting.",
+        "Allow the derived entrypoint to continue using its normal post-swap logic; the requested conversion has silently been omitted."
+      ],
+      "lens": "accounting#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Native-denominated removal fees cannot be settled",
+      "severity": "medium",
+      "location": "swap/Swapper.sol:230-244 (_decreaseLiquidity)",
+      "description": "_decreaseLiquidity invokes positionManager.modifyLiquidities without forwarding any native value. The first action in FeeFirstRemovalLib.encodeDecrease is a zero-liquidity INCREASE_LIQUIDITY with maximal token inputs specifically intended to settle the hook's outstanding removal fee. When the position's native currency is used for that fee, PositionManager requires the native amount through msg.value; the Swapper contract's existing ETH balance is not implicitly forwarded by an external call.",
+      "impact": "Removal of a native-token position reverts whenever the hook requires a positive native-denominated fee. The position cannot complete its removal lifecycle through this helper, potentially locking the user's liquidity until a separate fee-settlement or recovery path exists.",
+      "exploit_steps": [
+        "Create or use a V4 position whose pool contains native ETH and whose hook charges a positive native-denominated fee during removal.",
+        "Ensure the Swapper-derived contract has sufficient ETH to pay that fee.",
+        "Invoke the derived contract's position-removal function, causing it to call _decreaseLiquidity.",
+        "_decreaseLiquidity calls positionManager.modifyLiquidities with no {value: ...}, so the fee-first zero-liquidity increase receives msg.value == 0.",
+        "PositionManager cannot settle the native fee and reverts, preventing the subsequent decrease and TAKE_PAIR stages from executing."
+      ],
+      "lens": "lifecycle#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Same-pool planner discards state accumulated while crossing initialized ticks",
+      "severity": "medium",
+      "location": "math/LiquidityCalculator.sol:650-661 and _traverseTicks",
+      "description": "calculateSamePool constructs a temporary TraverseTicksParams value and passes it to _traverseTicks without returning the mutated state. _traverseTicks updates params.state, including liquidity, sqrtPrice, amount0Target, and amount1Target, when a tick is crossed at lines 927-943. Because the caller later reads the original local state at lines 658-661, the crossed-tick progress is discarded. The subsequent analytic calculation therefore uses the pre-crossing price, liquidity, and token balances whenever the optimal swap crosses an initialized tick.",
+      "impact": "The returned swap input, output, and final sqrtPrice can be materially incorrect for pools with initialized ticks between the current price and the balancing point. Integrators executing the returned plan may receive less output than quoted, leave the position materially unbalanced, or revert when using the quoted output as a minimum.",
+      "exploit_steps": [
+        "Use a V4 pool with nonzero active liquidity and at least one initialized tick in the direction of the balancing swap.",
+        "Provide token amounts and a position range such that the optimal same-pool balancing swap must cross that initialized tick.",
+        "Call the calculateSamePool overload without outputFeePips.",
+        "During execution, _traverseTicks crosses the tick and updates only its temporary TraverseTicksParams.state.",
+        "Observe that calculateSamePool reads the unchanged original state after _traverseTicks and computes the final plan from the pre-crossing liquidity and price.",
+        "Execute the returned plan through an integrating liquidity-management contract; the actual pool swap follows post-crossing liquidity and produces a different result from the quoted plan."
+      ],
+      "lens": "lifecycle#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Constant-liquidity quotes report input that the capped route cannot consume",
+      "severity": "medium",
+      "location": "math/LiquidityCalculator.sol:_planConstantLiquidity and _routeOutput (lines 472-488, 495-516)",
+      "description": "_planConstantLiquidity sets inputAmount to the entire surplus-side balance, while _routeOutput caps nextSqrtPrice at MIN_SQRT_PRICE + 1 or MAX_SQRT_PRICE - 1 when the supplied input would move the route beyond the valid price domain. The capped output is returned, but the input is never reduced to the amount actually consumed to reach that bound. Thus the returned plan can claim that a large amount was swapped while outputAmount only prices the smaller amount that reaches the price bound.",
+      "impact": "Integrators executing the returned plan can transfer or approve more input than the quoted output supports. Depending on router behavior, the unused input can remain stranded in the router, the swap can revert because the exact-input amount cannot be fully consumed, or downstream accounting can treat unspent input as swapped. This also breaks the calculator's input/output economic invariant.",
+      "exploit_steps": [
+        "Call the constant-liquidity calculateSimple overload with nonzero swapLiquidity, a route sqrt price close to MIN_SQRT_PRICE or MAX_SQRT_PRICE, valid fees, and a position outside its range so the planner selects the entire surplus balance as input.",
+        "Choose amount0 or amount1 large enough that the net input would move the route past the corresponding TickMath price bound.",
+        "Observe that _routeOutput caps nextSqrtPrice and computes only the output available up to that bound, but _planConstantLiquidity still returns the original full surplus amount as inputAmount.",
+        "Execute a swap using the returned inputAmount; the route can only consume the bounded amount, causing unspent-input handling, a revert, or incorrect accounting."
+      ],
+      "lens": "math_precision#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Swap-direction comparison saturates before the final Q96 scaling",
+      "severity": "medium",
+      "location": "math/LiquidityCalculator.sol:_checkSwapDirectionInRange (lines 1217-1222)",
+      "description": "The token0 liquidity estimate is formed in two stages: `_mulDivSaturating(sqrtPrice, sqrtUpper, sqrtUpper - sqrtPrice)` followed by multiplication by amount0 and division by Q96. If the first intermediate quotient exceeds uint256, `_mulDivSaturating` returns uint256.max, even though the complete expression after the later Q96 division may fit in uint256. The saturation therefore understates the token0 liquidity estimate by many orders of magnitude and can reverse the surplus-side comparison. This is possible when sqrtPrice is very close to sqrtUpper at high ticks, where the first quotient is above 2^256 but the final quotient is still representable.",
+      "impact": "The planner can select token1-to-token0 when token0 is actually the surplus side, causing an unnecessary or opposite-direction swap. The resulting price impact and swap fee are charged on the wrong asset side, and deposit planners can produce materially unbalanced or failing liquidity deposits.",
+      "exploit_steps": [
+        "Use a valid range near the upper TickMath boundary, for example upperTick = TickMath.MAX_TICK and lowerTick = upperTick - 1.",
+        "Supply an in-range sqrtPrice only a few integer units below sqrtUpper so `sqrtPrice * sqrtUpper / (sqrtUpper - sqrtPrice)` exceeds uint256.max, while the same value divided by Q96 remains representable.",
+        "Choose amount0 = 1 and choose amount1 so that the true token1 liquidity capacity lies above the saturated estimate `uint256.max / Q96` but below the true token0 capacity.",
+        "Call swapDirection or a calculateSimple overload. The helper saturates the intermediate token0 factor, reports token1 as the surplus side, and returns false even though the unsaturated comparison requires token0-to-token1.",
+        "Execute the returned plan through an integrating liquidity manager; it swaps the wrong side and incurs unnecessary fee and price-impact loss or fails to reach the intended balance."
+      ],
+      "lens": "math_precision#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Same-pool analytic quote rounds fee gross-up down",
+      "severity": "medium",
+      "location": "math/LiquidityCalculator.sol:696-710 and 729-743",
+      "description": "The analytic same-pool solver converts the net token amount required to move the price into a gross amount including the pool fee with `mulDiv(MAX_FEE_PIPS, MAX_FEE_PIPS - state.feeRate)`, which floors the result. Uniswap's exact-input swap logic charges the fee with rounding up, so the required gross amount is `ceil(netAmount * MAX_FEE_PIPS / (MAX_FEE_PIPS - fee))`. When the quotient is non-integral, the returned `inputAmount` is one unit too small while `outputAmount` is calculated for the larger target price movement.",
+      "impact": "The returned plan can claim an output that the actual pool swap cannot produce. Integrators using the calculator's output as `amountOutMinimum` can have valid swaps revert; if no matching minimum is enforced, the position receives less output than quoted and can remain imbalanced.",
+      "exploit_steps": [
+        "Use a pool with a nonzero fee and an in-range position whose analytic partial swap requires a net input amount `N` such that `N * 1e6` is not divisible by `1e6 - feeRate`.",
+        "Provide token amounts that cause `calculateSamePool` to enter the analytic branch at lines 705-710 or 738-743.",
+        "Observe that the function returns `floor(N * 1e6 / (1e6 - feeRate))` as part of `inputAmount`, whereas the pool's `SwapMath.computeSwapStep` requires the rounded-up gross amount.",
+        "Execute the returned input amount against the pool. The pool consumes one less unit of effective input than the quoted price movement and returns less than the reported `outputAmount`, causing an exact quoted minimum to revert or leaving the minted position underfunded."
+      ],
+      "lens": "math_precision#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Liquidity-removal minimums do not account for fee-on-transfer deductions",
+      "severity": "medium",
+      "location": "Swapper.sol:_decreaseLiquidity (lines 230-248)",
+      "description": "The supplied minima are encoded into the PositionManager's DECREASE_LIQUIDITY action, while the subsequent TAKE_PAIR transfers the withdrawn tokens to address(this). The code then reports the balance difference after that transfer. For a fee-on-transfer token, the PositionManager can validate the gross liquidity-withdrawal amount against amount0Min/amount1Min, while the token transfer to this contract deducts a fee. There is no post-TAKE_PAIR check that the net balance increase still satisfies the requested minimum.",
+      "impact": "A caller can receive less than the requested minimum amount even though the removal succeeds. The transfer-tax recipient, potentially controlled by the token issuer, captures the difference; downstream accounting also treats the reduced net amount as the removal result.",
+      "exploit_steps": [
+        "Use a fee-on-transfer ERC20 as one of the position currencies and create a position containing that token.",
+        "Call a derived contract operation that invokes _decreaseLiquidity with amount0Min or amount1Min equal to the expected gross withdrawal.",
+        "The DECREASE_LIQUIDITY action passes its gross output minimum, then TAKE_PAIR transfers the token to the Swapper contract.",
+        "The token deducts its transfer fee during TAKE_PAIR, so the Swapper's post-operation balance increase is below the requested minimum even though the PositionManager call does not revert."
+      ],
+      "lens": "external_calls#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Balance-delta accounting is unsafe for rebasing tokens",
+      "severity": "medium",
+      "location": "Swapper.sol:_routerSwap (lines 83-84 and 129-130), Swapper.sol:_decreaseLiquidity (lines 222-248)",
+      "description": "Both helpers assume that the difference between pre-call and post-call token balances is exclusively caused by the intended transfer. _routerSwap computes amountOutDelta as balanceOutAfter - balanceOutBefore and amountInDelta as balanceInBefore - balanceInAfter; _decreaseLiquidity uses the same pattern for removal proceeds. A rebasing token can change the contract's balance during the external router, WETH, hook, or PositionManager call. A positive rebase of an output token is counted as swap output or liquidity proceeds, while a negative rebase can cause the subtraction to underflow and revert.",
+      "impact": "If a derived contract credits, deposits, mints shares, or sizes liquidity using these returned amounts, an attacker-controlled or callback-triggered positive rebase can cause it to over-credit value that was not received from the swap or withdrawal. Negative rebases can permanently make swaps or withdrawals involving the token revert until the token balance changes again.",
+      "exploit_steps": [
+        "Provide an accepted rebasing token as tokenOut, or as a position currency, and ensure the Swapper already holds a balance of that token.",
+        "Invoke a derived swap or liquidity-removal operation; the helper records the pre-call balances.",
+        "During the external call, trigger a positive rebase affecting the Swapper, either through the token's transfer behavior or another callable token operation.",
+        "The helper subtracts the old balance from the rebased balance and reports the rebase increase as amountOutDelta or removal proceeds; downstream logic can then credit or mint against the inflated amount.",
+        "Alternatively, trigger a negative rebase of tokenIn between the snapshots; the balance-after value becomes smaller than the balance-before value and the subtraction at _routerSwap line 129 or _decreaseLiquidity line 247 reverts."
+      ],
+      "lens": "external_calls#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Caller-controlled router commands can send approved funds to an arbitrary recipient",
+      "severity": "high",
+      "location": "swap/Swapper.sol:90-136 (_routerSwap)",
+      "description": "The function forwards caller-supplied Universal Router or 0x calldata without validating the commands, recipient, or that a real swap occurred. For Universal Router calls, the contract first transfers `params.amountIn` to the router at line 105, after which the supplied commands can simply sweep those tokens to an attacker. The only postcondition is `amountOutDelta >= amountOutMin`; when `amountOutMin` is zero, an output of zero is accepted.",
+      "impact": "A public derived entrypoint that forwards user-supplied swap data can be used to drain the Swapper's existing token balance, up to the supplied `amountIn`, without providing any output.",
+      "exploit_steps": [
+        "Call a derived public function that invokes `_routerSwap` with an ERC20 `tokenIn`, an amount backed by the contract's balance, `amountOutMin = 0`, and `swapData` identifying the configured Universal Router.",
+        "Encode a Universal Router `SWEEP` command that sends the transferred `tokenIn` balance to the attacker's address instead of performing a swap.",
+        "The contract transfers `amountIn` to the Universal Router, which sweeps it to the attacker.",
+        "The output-token balance remains unchanged, so `amountOutDelta` is zero and the check at line 132 succeeds because the minimum is zero."
+      ],
+      "lens": "external_calls#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Empty swap data silently skips the requested swap",
+      "severity": "medium",
+      "location": "swap/Swapper.sol:82-136 (_routerSwap)",
+      "description": "For a nonzero amount that is not a direct WETH/ETH conversion, the function does nothing when `params.swapData.length == 0`. It then computes zero balance deltas and only checks the caller-provided minimum output. With `amountOutMin == 0`, the function succeeds and emits a `Swap` event with zero amounts instead of reverting with the declared `MissingSwapData` error.",
+      "impact": "A caller can cause a swap-dependent operation to continue without executing a swap. Downstream logic that assumes the helper performed the requested conversion can proceed with an unbalanced token amount or incorrect accounting.",
+      "exploit_steps": [
+        "Invoke a derived entrypoint that calls `_routerSwap` for a non-direct token pair with `amountIn > 0`.",
+        "Pass an empty `swapData` payload and `amountOutMin = 0`.",
+        "No router or token conversion is called; both before/after balance deltas are zero.",
+        "The slippage check passes and the caller receives a successful return instead of a revert."
+      ],
+      "lens": "external_calls#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Native-fee liquidity removals do not forward ETH to the position manager",
+      "severity": "high",
+      "location": "swap/Swapper.sol:230-244 (_decreaseLiquidity)",
+      "description": "`positionManager.modifyLiquidities` is called without a `{value: ...}` modifier. The removal batch begins with a zero-liquidity `INCREASE_LIQUIDITY` specifically to settle hook fees, and that settlement can require native ETH. `NativeAssetLib.balanceIfNative` exists for forwarding the contract's ETH balance to payable position-manager calls, but it is not used here. ETH held by the Swapper is not automatically available as `msg.value` to the external call.",
+      "impact": "Removing liquidity from a native-token pool whose hook fee is payable in native ETH reverts during the fee-settlement increase, permanently blocking the removal path until the contract is upgraded or the position is otherwise recovered.",
+      "exploit_steps": [
+        "Create or use a position whose pool contains native ETH and whose hook charges a native-token protocol fee during removal.",
+        "Ensure the Swapper holds enough ETH to pay the fee, or that the removal would otherwise produce native ETH.",
+        "Invoke a derived function that calls `_decreaseLiquidity`.",
+        "The fee-first batch reaches the zero-liquidity increase, but `modifyLiquidities` has `msg.value == 0`; native settlement fails and the entire removal reverts."
+      ],
+      "lens": "external_calls#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Balance-delta accounting assumes tokens cannot rebase or charge transfer-side effects",
+      "severity": "medium",
+      "location": "swap/Swapper.sol:83-133 (_routerSwap)",
+      "description": "The helper treats the difference between pre- and post-call token balances as the swap input/output, assuming the only balance changes during the external router call are the swap transfers. A rebasing or callback-enabled token can change the Swapper's balance independently during the call. An increase in the input balance causes the checked subtraction at line 129 to underflow; a decrease inflates `amountInDelta`; and an increase in the output balance is counted as swap proceeds and can satisfy `amountOutMin` without equivalent router output. Fee-on-transfer input tokens are also sent to the router as an exact `params.amountIn` at line 105 even though the router receives less than that amount.",
+      "impact": "Rebasing tokens can make swaps revert or return fabricated deltas, while fee-on-transfer tokens can make exact-input router executions fail or leave downstream accounting inconsistent. If returned deltas are used to size liquidity or credit shares, the protocol can account for amounts that were not produced by the swap.",
+      "exploit_steps": [
+        "Use a rebasing or callback-enabled token as `tokenIn` or `tokenOut` in a route accepted by a derived entrypoint.",
+        "During the router interaction, cause the token to change the Swapper's balance independently of the swap, for example by rebasing or by applying a transfer-side balance adjustment.",
+        "The helper calculates deltas from the altered balances rather than isolating the swap transfers; an input-side increase reverts at the subtraction, while an output-side increase is credited as swap output.",
+        "Alternatively, use a fee-on-transfer `tokenIn`; line 105 transfers the nominal amount while the router receives less, causing exact-input route data to fail or produce an amount different from the helper's assumptions."
+      ],
+      "lens": "external_calls#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Saturating liquidity comparison can select the wrong swap direction",
+      "severity": "medium",
+      "location": "math/LiquidityCalculator.sol:1218-1222, 1227-1235",
+      "description": "_checkSwapDirectionInRange compares the two liquidity requirements after _mulDivSaturating has clamped every result that does not fit uint256 to type(uint256).max. Saturation does not preserve ordering when both sides overflow. For example, with sqrtPrice = 2**96, ticks -1 and 1, amount0 = 2**245, and amount1 = 2**244, the true token0-supported liquidity is greater than the token1-supported liquidity, so the direction should be token0-to-token1. Both calculated values overflow and become uint256.max, causing liquidity0 > liquidity1 to be false and selecting token1-to-token0 instead.",
+      "impact": "A caller using swapDirection or any planner that relies on _shouldSwap0to1 can swap the non-surplus token, charging unnecessary fees and materially worsening the deposit balance. The inputs are valid uint256 values and can be supplied by a large-token or high-decimal asset.",
+      "exploit_steps": [
+        "Use an in-range position with lowerTick = -1, upperTick = 1 and sqrtPriceX96 = 2**96.",
+        "Supply amount0 = 2**245 and amount1 = 2**244 to swapDirection or a calculateSimple/calculateSamePool call.",
+        "The token0 liquidity calculation and token1 liquidity calculation both saturate to uint256.max, even though the uncapped token0 requirement is larger.",
+        "Observe that the function returns false, selecting token1-to-token0 rather than the correct token0-to-token1 direction.",
+        "Execute the returned plan; the planner can consume token1 and pay swap fees despite token0 being the surplus side."
+      ],
+      "lens": "adversarial#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Same-pool planning has an attacker-controlled unbounded tick traversal",
+      "severity": "medium",
+      "location": "math/LiquidityCalculator.sol:650-651, 854-945",
+      "description": "calculateSamePool invokes _traverseTicks, whose do/while loop has no maximum number of crossed ticks. Unlike the external-route quote path, it has no MAX_ROUTE_QUOTE_CROSSINGS-style bound. Each iteration can perform bitmap searches and a getTickLiquidity pool-manager read before continuing toward the next initialized tick.",
+      "impact": "An attacker can populate a V4 pool with a large number of initialized ticks and choose liquidity and an imbalanced input so that the balancing point is beyond many of them. Any on-chain vault, automator, or hook that calls calculateSamePool as part of a money-moving transaction can be forced to exceed the transaction gas limit and revert, blocking deposits, rebalances, or other operations for that pool.",
+      "exploit_steps": [
+        "Create or use a pool in which the attacker initializes many successive ticks, using minimal liquidity where necessary so the active liquidity remains nonzero and the traversal direction remains unchanged.",
+        "Ensure the target position range spans those ticks and submit a strongly one-sided amount0 or amount1 so the balancing point lies beyond the populated tick ladder.",
+        "Cause an integrating contract to call calculateSamePool for that pool.",
+        "_traverseTicks repeatedly calls _locateNextTick and getTickLiquidity for every crossed tick without a global bound.",
+        "Provide enough initialized ticks that the call exceeds the block or transaction gas limit, reverting the integrating money-moving operation."
+      ],
+      "lens": "adversarial#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Nonempty swap amount with empty swap data silently succeeds as a no-op",
+      "severity": "medium",
+      "location": "swap/Swapper.sol:82-137 (_routerSwap)",
+      "description": "When amountIn is nonzero, the function only performs an action for a direct WETH/ETH conversion or when swapData.length > 0. There is no revert in the empty-data branch. The subsequent balance measurements therefore return amountInDelta = 0 and amountOutDelta = 0; if amountOutMin is zero, the slippage check passes and the function emits a successful-looking Swap event with zero deltas.",
+      "impact": "A caller or operator can cause a required conversion to be skipped while the surrounding operation continues as if the swap path succeeded. This can leave rebalancing or liquidity-deposit logic with the original one-sided assets, and can create incorrect accounting wherever the caller uses the requested amount rather than independently rejecting a zero measured delta.",
+      "exploit_steps": [
+        "Invoke a derived contract entrypoint that forwards a nonzero amountIn to _routerSwap with an empty swapData payload and amountOutMin = 0.",
+        "The direct WETH/ETH branch is false and the router branch is skipped.",
+        "The input and output balances remain unchanged, so both measured deltas are zero.",
+        "The amountOutDelta >= amountOutMin check succeeds and the function returns without reverting.",
+        "Allow the surrounding operation to continue with no conversion having occurred."
+      ],
+      "lens": "adversarial#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Non-direct swaps silently succeed without executing when swap data is empty",
+      "severity": "medium",
+      "location": "swap/Swapper.sol:82-137 (_routerSwap)",
+      "description": "For a nonzero amountIn, the function only performs an action for a direct WETH/ETH pair or when swapData.length > 0. If the pair is not a direct wrapped-native swap and swapData is empty, execution falls through without reverting with MissingSwapData or SwapFailed. The function then computes zero balance deltas, and succeeds whenever amountOutMin is zero.",
+      "impact": "A derived deposit, leverage, or liquidity-management operation can continue as though a required swap succeeded while no input was consumed and no output was received. This can leave positions unbalanced, strand the input asset in the contract, or cause downstream accounting to credit value based on a swap that never occurred. It also allows an operator or caller to grief any operation that assumes successful return implies execution.",
+      "exploit_steps": [
+        "Invoke a derived contract entrypoint that calls _routerSwap with a non-direct token pair, amountIn greater than zero, amountOutMin equal to zero, and empty swapData.",
+        "The direct-swap check is false and the swap-data branch is skipped, so no router or token conversion is executed.",
+        "The before-and-after balances are unchanged, causing amountInDelta and amountOutDelta to both equal zero.",
+        "The amountOutMin check passes and _routerSwap returns successfully, allowing the derived operation to proceed with an unsatisfied swap."
+      ],
+      "lens": "adversarial#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Same-pool planning has an attacker-controlled unbounded tick-crossing loop",
+      "severity": "medium",
+      "location": "math/LiquidityCalculator.sol:650-651 and _traverseTicks at lines 857-945",
+      "description": "calculateSamePool calls _traverseTicks without any maximum crossing count or total-work bound. _traverseTicks repeatedly searches for and crosses initialized ticks until the simulated balance direction reverses. Unlike the external-route planner, which enforces MAX_ROUTE_QUOTE_CROSSINGS, the same-pool planner can process an arbitrarily large number of initialized ticks and performs external getTickLiquidity calls for every crossing.",
+      "impact": "An attacker can populate a permissionless V4 pool with many dust positions at successive initialized ticks while maintaining nonzero active liquidity. A sufficiently large one-sided calculation then traverses those ticks and can exhaust the transaction gas limit. Any synchronous deposit, rebalance, leverage, or automation flow that relies on calculateSamePool can be made to revert, preventing users from executing the affected operation.",
+      "exploit_steps": [
+        "In a pool used by an integrating caller, create many initialized ticks in the intended swap direction by adding small-liquidity positions with successive boundaries.",
+        "Maintain enough base liquidity that the simulated route continues crossing the initialized ticks rather than stopping immediately at zero liquidity.",
+        "Submit or cause an integration call to calculateSamePool with a sufficiently large surplus amount and a range whose balancing point lies beyond the attacker-created tick ladder.",
+        "_traverseTicks enters its do-while loop and processes every initialized tick without a crossing limit until the caller runs out of gas, reverting the surrounding state-changing operation."
+      ],
+      "lens": "adversarial#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Same-pool tick traversal result is discarded and stale pre-crossing state is used",
+      "severity": "medium",
+      "location": "math/LiquidityCalculator.sol:568-661, 857-945",
+      "description": "calculateSamePool constructs a new TraverseTicksParams memory struct at line 651 and passes the current SwapState and sqrtPrice into _traverseTicks. _traverseTicks updates params.state, params.sqrtPrice, and params.state amounts/liquidity while crossing initialized ticks, but it does not return the updated values. Because the nested SwapState and scalar sqrtPrice were copied into the temporary TraverseTicksParams struct, the caller's original state and sqrtPrice remain at their pre-traversal snapshots. Lines 653-661 then read lastLiquidity, lastAmount0, lastAmount1, and sqrtPriceLast from this stale state, causing the analytic solver and returned final price to ignore liquidity changes at crossed ticks.",
+      "impact": "For a same-pool balancing swap whose path crosses an initialized tick, the calculator returns an input amount, output amount, and final sqrtPrice based on the old liquidity and token balances rather than the post-crossing pool state. An integrating liquidity manager can therefore execute an incorrectly sized swap, leaving the deposit imbalanced or causing an optimistic quote to be used for downstream slippage and accounting decisions.",
+      "exploit_steps": [
+        "Use a V4 pool with an initialized tick between the current price and the price movement required by the supplied token amounts, with a liquidityNet change at that tick.",
+        "Call calculateSamePool with amounts that make _traverseTicks cross that initialized tick.",
+        "_traverseTicks updates only its local TraverseTicksParams.state and TraverseTicksParams.sqrtPrice, then returns without exposing those updates.",
+        "calculateSamePool reads the original state at lines 657-661 and computes the final swap using the pre-crossing liquidity and amounts.",
+        "Apply the returned plan to the actual pool; the actual swap encounters the crossed-tick liquidity configuration, so its result differs from the calculator's stale plan."
+      ],
+      "lens": "temporal_staleness#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Maximum uint256 swap amounts are truncated by uint256-to-int256 conversion",
+      "severity": "medium",
+      "location": "math/LiquidityCalculator.sol:374-377 (_quoteThroughTicksState)",
+      "description": "The exact-input quote passes `-int256(remaining)` to `SwapMath.computeSwapStep` without constraining `remaining` to `type(int256).max`. For `remaining == type(uint256).max`, the cast produces `int256(-1)` and the negation supplies an exact-input amount of only `1`. The quote therefore consumes and prices only a tiny fraction of the requested amount, while the surrounding logic treats the remainder as unconsumed and returns a severely undersized plan.",
+      "impact": "A live-route liquidity plan for a valid near-maximum token amount can return a one-unit or otherwise tiny swap instead of the requested balancing swap. Integrators executing the returned plan leave nearly all surplus tokens unswapped and can mint an incorrectly balanced or zero-liquidity position.",
+      "exploit_steps": [
+        "Call the live-route `calculateSimple` overload with a valid pool having nonzero liquidity, a valid in-range or out-of-range position, and a surplus-side amount of `type(uint256).max`.",
+        "Ensure the route quote reaches `_quoteThroughTicksState` with that amount as `amountIn`.",
+        "At the first quote step, observe that `-int256(type(uint256).max)` equals `1`, so the route prices only one input unit and reports almost the entire requested amount as unspent.",
+        "Use the returned plan in the liquidity operation; it swaps only the tiny consumed amount and leaves the position materially unbalanced."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Same-pool planning has no bound on initialized-tick traversal",
+      "severity": "medium",
+      "location": "math/LiquidityCalculator.sol:857-945 (_traverseTicks)",
+      "description": "`_traverseTicks` loops indefinitely until the swap direction reverses or the target is reached, with no equivalent of `MAX_ROUTE_QUOTE_CROSSINGS`. It performs bitmap searches and `getTickLiquidity` storage reads for every initialized tick crossed. A pool with many initialized ticks and a large surplus can force traversal across the entire requested range; the external-route planner has an explicit 64-step bound, but same-pool planning does not.",
+      "impact": "A permissionless pool participant can populate many initialized ticks and make an on-chain caller of `calculateSamePool` exceed the block gas limit. Any vault, hook, or automator that invokes the calculator during a state-changing operation can have its deposit or rebalance path permanently griefed until configuration changes or the pool state is altered.",
+      "exploit_steps": [
+        "Use a pool with a small tick spacing and create many initialized liquidity ticks across a broad range through permissionless liquidity positions.",
+        "Choose a same-pool calculation with a large enough surplus amount that the simulated swap direction remains unchanged while crossing those ticks.",
+        "Invoke `calculateSamePool`; `_traverseTicks` searches and reads each initialized tick without a step cap.",
+        "Repeat or retain the tick-heavy pool state so transactions that call the calculator consume all available gas and revert."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "One-unit in-range surpluses are always treated as zero swap",
+      "severity": "medium",
+      "location": "math/LiquidityCalculator.sol:527-555 (_solveRouteInputInRange) and 406-445 (_solveInputOnQuote)",
+      "description": "Both in-range bisection solvers return the lower bracket. When the surplus-side input is exactly one raw unit, `hi == 1`, so `_solveRouteInputInRange` fails its `hi - lo > 1` loop condition and returns `0`; `_solveInputOnQuote` likewise has `tolerance == 1`, skips its loop, and returns `0`. This occurs even when swapping that one unit would produce at least one unit of the deficient token.",
+      "impact": "A valid in-range deposit containing a one-unit surplus is planned as a no-op. For zero-decimal tokens, that single raw unit can be an economically significant whole token; the resulting liquidity deposit can mint no or materially less liquidity and leave the user's surplus asset stranded or cause the downstream mint/rebalance operation to revert.",
+      "exploit_steps": [
+        "Select a valid in-range position and a route with zero or low fees and sufficient liquidity such that one unit of token0 produces at least one unit of token1.",
+        "Call either `calculateSimple` with `amount0 = 1, amount1 = 0` or the corresponding same-pool planner with the same one-unit surplus.",
+        "The direction check selects token0-to-token1, but the solver's high bracket is `1`; its loop does not execute and it returns `inputAmount = 0` and `outputAmount = 0`.",
+        "Execute the returned plan; no balancing swap occurs even though a one-unit swap was feasible, leaving the deposit one-sided or causing the subsequent in-range liquidity mint to fail."
+      ],
+      "lens": "edge_case_boundary#1",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Large swap amounts are truncated or overflow when cast to int256",
+      "severity": "medium",
+      "location": "math/LiquidityCalculator.sol:374-377 and 891-915",
+      "description": "The tick-walking paths convert caller-supplied uint256 amounts to int256 and negate them: `-int256(remaining)` and `-int256(params.state.amount0Target/amount1Target)`. Values above `type(int256).max` do not represent the original amount. For example, `type(uint256).max` converts to `-1` and negates to `1`, while `2**255` can overflow during negation. The resulting quote therefore prices only a tiny amount or reverts instead of processing the supplied amount.",
+      "impact": "A caller holding a token balance above the signed-integer limit can receive a materially undersized or reverting liquidity-balancing plan. If a consuming contract trusts the returned plan, it can execute an unbalanced swap or be unable to process the deposit.",
+      "exploit_steps": [
+        "Use a valid V4 pool and position range with a nonzero active liquidity value.",
+        "Call the live-route `calculateSimple` with the position below or above its range so the full surplus amount is selected as `inputAmount`, and supply an amount greater than `type(int256).max`.",
+        "The quote reaches `_quoteThroughTicksState`, where `-int256(remaining)` truncates the amount or overflows.",
+        "Observe that the calculator returns a quote for only a small portion of the requested amount or reverts instead of producing a quote for the full input."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Token1-to-token0 quote overflows before applying the price ceiling",
+      "severity": "medium",
+      "location": "math/LiquidityCalculator.sol:509-513",
+      "description": "The token1-to-token0 constant-liquidity path computes `uint256 nextRaw = uint256(route.sqrtPrice) + FullMath.mulDiv(amountInNet, FixedPoint96.Q96, route.liquidity);` and only then checks whether `nextRaw >= TickMath.MAX_SQRT_PRICE`. With a sufficiently large valid input, the addition itself overflows before the intended ceiling clamp is reached.",
+      "impact": "Valid maximum-sized token1 inputs can make the public calculator revert instead of returning a capped quote. This can block a deposit or automated liquidity operation whenever a large surplus amount is passed to the planner.",
+      "exploit_steps": [
+        "Call the pure `calculateSimple` overload with a nonzero route price, `swapLiquidity = 2**96`, `feeRate = 0`, and `outputFeePips = 0`.",
+        "Set the position price below `sqrtLower` and provide `amount1 = type(uint256).max`, `amount0 = 0`, so the planner selects the token1-to-token0 out-of-range branch and attempts to quote the full amount.",
+        "The expression `FullMath.mulDiv(amountInNet, Q96, swapLiquidity)` evaluates to approximately `type(uint256).max`.",
+        "Adding `route.sqrtPrice` to that result overflows before the `nextRaw >= MAX_SQRT_PRICE` check executes, causing the calculation to revert."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Proportional liquidity removal uses an overflowing multiply instead of mulDiv",
+      "severity": "medium",
+      "location": "planning/AutoLeverageLib.sol:141-145",
+      "description": "`liquidityToRemove` calculates `uint128(uint256(currentLiquidity) * removeValue / totalValue)`. The multiplication occurs before division in uint256 arithmetic, so it can overflow even when `removeValue <= totalValue` and the final proportional result would fit in uint128. The subsequent cap check is also performed after the narrowing cast, so values exceeding uint128 can be truncated before being compared.",
+      "impact": "A leverage or deleverage operation using large but valid value parameters can revert during liquidity sizing, denying the operation. If the proportional result exceeds uint128, the post-cast cap check can also return an incorrect, under-sized liquidity amount.",
+      "exploit_steps": [
+        "Invoke a consuming leverage component with `currentLiquidity = type(uint128).max`, `removeValue = 2**255`, and `totalValue = type(uint256).max`.",
+        "These values satisfy `removeValue <= totalValue`, but `uint256(currentLiquidity) * removeValue` exceeds uint256.",
+        "The multiplication at line 142 overflows and the sizing call reverts before calculating the valid proportional result.",
+        "For an oversized final quotient, observe that the uint128 cast truncates it before line 143, preventing the cap from reliably limiting the result to `currentLiquidity`."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "",
+      "poc": null
+    },
+    {
+      "title": "Nonzero swap with empty swap data silently succeeds as a no-op",
+      "severity": "medium",
+      "location": "swap/Swapper.sol:82-137",
+      "description": "When `params.amountIn > 0` but `params.swapData.length == 0`, the function enters neither the direct WETH conversion branch nor either router branch. It then measures unchanged balances, obtains `amountInDelta = 0` and `amountOutDelta = 0`, and succeeds whenever `amountOutMin == 0`. No `MissingSwapData` or other failure is raised.",
+      "impact": "A consuming deposit, leverage, or repayment path can proceed as though its requested swap was executed while receiving no output. The input remains stranded in the contract and the subsequent operation may be underfunded or execute with an unbalanced token pair.",
+      "exploit_steps": [
+        "Reach any derived-contract entrypoint that calls `_routerSwap` with a positive `amountIn`, `amountOutMin = 0`, and an empty `swapData` payload.",
+        "Ensure the token pair is not a direct WETH/ETH conversion.",
+        "The function skips all external execution, measures zero balance deltas, and does not revert.",
+        "The caller receives a successful return with zero input and output deltas and may continue its money-moving operation without the requested swap."
+      ],
+      "lens": "edge_case_boundary#2",
+      "judge_note": "",
+      "poc": null
+    }
+  ]
+}
